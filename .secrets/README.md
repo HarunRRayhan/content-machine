@@ -21,6 +21,7 @@ README and the `*.env.example` templates are tracked.
 | File | Holds | Used for |
 |---|---|---|
 | `railway.env` | `RAILWAY_PROJECT_ID`, `RAILWAY_PROJECT_TOKEN` | `railway` CLI / API calls against the `cm.harun.dev` Railway project — deploy config, env vars, domains |
+| `cloudploy-login.env` | `LOGIN_URL`, `LOGIN_EMAIL`, `LOGIN_PASSWORD` | Browser login to the production admin panel (default `https://cm.harun.dev/login`). Agents read this to sign in and check the live site. Never print the password. |
 
 ## Adding a new one
 
