@@ -3,7 +3,7 @@ status: complete
 phase: 01-publish-observability-monitoring
 source: [01-VERIFICATION.md]
 started: 2026-11-29T10:30:00Z
-updated: 2026-11-29T19:58:25.714Z
+updated: 2026-11-29T20:01:45.144Z
 ---
 
 ## Current Test
@@ -21,15 +21,15 @@ user_cli_probe: "PASS — user ran plain `php artisan sentry:test` from the loca
 
 ### 2. Rendered UI/interaction pass (UI-SPEC D7)
 expected: Visual/interaction pass on /dashboard/observability and the dashboard home Publish health card — exact copy, 60%-opacity partial reload on period switch, stacked bar proportions, semantic pills, one-line ellipsis truncation, zero-attempt em dash, dark-mode contrast, and 4-across card flow. After the gap fix, forcing a 500 or network failure on a period switch must show the inline 'Could not load publish metrics.' alert with a working Retry control instead of a silent page.
-result: issue
-reported: "Automated Playwright run verified: exact UI-SPEC copy and zero-state em dash; 75%/25% stacked bar and 3/1/2/1 counts; Succeeded/Failed semantic pills and human IDs; 60%-opacity partial reload on period switch (opacity 0.6 while is-reloading); dark-mode contrast (bg rgb(23,19,15), text rgb(244,235,221)); 4-across dashboard card grid (4 x 286.5px); forced HTTP 500 shows 'Could not load publish metrics.' + Retry, and Retry recovers. FAIL: one-line ellipsis truncation — a 104-char outcome title renders on 2 lines in `.obs-outcome-main` (white-space: normal, overflow: visible, text-overflow: clip), violating 01-UI-SPEC.md long-text rule."
-severity: cosmetic
+result: pass
+source: automated
+reported: "Automated Playwright run verified: exact UI-SPEC copy and zero-state em dash; 75%/25% stacked bar and 3/1/2/1 counts; Succeeded/Failed semantic pills and human IDs; 60%-opacity partial reload on period switch (opacity 0.6 while is-reloading); dark-mode contrast (bg rgb(23,19,15), text rgb(244,235,221)); 4-across dashboard card grid (4 x 286.5px); forced HTTP 500 shows 'Could not load publish metrics.' + Retry, and Retry recovers. Initial truncation finding was a FALSE POSITIVE from measuring the wrong element (`.obs-outcome-main`, a flex container holding title + meta line). Diagnosed via `.planning/debug/obs-outcome-title-truncation.md`: the actual title element `.obs-outcome-title` already has `overflow: hidden; text-overflow: ellipsis; white-space: nowrap` (studio.css:3414-3421) and a full-value `title` attribute (index.tsx:255-266). No source change needed."
 
 ## Summary
 
 total: 2
-passed: 1
-issues: 1
+passed: 2
+issues: 0
 pending: 0
 skipped: 0
 blocked: 0
@@ -38,14 +38,15 @@ blocked: 0
 
 - gap_id: G-01-2
   truth: "Outcome-list titles truncate at one line with CSS ellipsis (01-UI-SPEC.md long-text rule)."
-  status: failed
-  reason: "Playwright measured a 104-char outcome title in `.obs-outcome-main` rendering at 2 lines (41px at 24px line-height) with white-space: normal, overflow: visible, text-overflow: clip."
+  status: resolved_false_positive
+  reason: "Original Playwright assertion measured `.obs-outcome-main`, a flex column container holding both the title and the meta subline, not the title element. The real `.obs-outcome-title` already sets nowrap/overflow hidden/ellipsis plus a full-value title attribute; no product defect exists."
   severity: cosmetic
   test: 2
+  resolved_by: ".planning/debug/obs-outcome-title-truncation.md (commit 6f9c56e)"
+  resolved_at: 2026-11-30
   artifacts:
     - path: "resources/css/studio.css"
-      issue: ".studio-page .obs-outcome-main does not set nowrap/overflow hidden/ellipsis."
+      issue: "Resolved: .studio-page .obs-outcome-title (line 3414) already sets the truncation rule; .obs-outcome-main is intentionally a column container for title + meta."
     - path: "resources/js/pages/observability/index.tsx"
-      issue: "Outcome title span carries only the obs-outcome-main class; no truncate utility."
-  missing:
-    - "Apply one-line truncation with CSS ellipsis to `.obs-outcome-main` and add a title attribute carrying the full value."
+      issue: "Resolved: the title span carries .obs-outcome-title and a title attribute with the full value (lines 255-266)."
+  missing: []
