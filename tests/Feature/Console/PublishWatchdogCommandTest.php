@@ -2,6 +2,8 @@
 
 namespace Tests\Feature\Console;
 
+use App\Actions\Observability\SendPublishWatchdogAlertAction;
+use App\Console\Commands\PublishWatchdogCommand;
 use App\Jobs\SendTelegramOutboundMessageJob;
 use App\Models\Post;
 use App\Models\PublishEvent;
@@ -16,6 +18,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
+use Mockery;
 use Monolog\LogRecord;
 use Tests\Concerns\FakesPublishChannel;
 use Tests\TestCase;
@@ -198,6 +201,42 @@ class PublishWatchdogCommandTest extends TestCase
         $this->assertSame($workspace->id, $warnings[0]->context['workspace_id']);
         $this->assertSame('stuck', $warnings[0]->context['condition']);
         $this->assertSame($post->id, $warnings[0]->context['publishable_id']);
+    }
+
+    public function test_alert_for_does_not_claim_the_day_key_when_no_owner_can_be_resolved(): void
+    {
+        $post = Post::factory()->create();
+        // workspace_id stays non-null in the database (FK); detach the
+        // relation in memory to simulate an unresolved recipient (WR-02).
+        $post->setRelation('workspace', null);
+        $dedupKey = sprintf('watchdog:stuck:post:%d:%s', $post->id, now()->format('Y-m-d'));
+        $action = Mockery::mock(SendPublishWatchdogAlertAction::class);
+        $action->shouldNotReceive('handle');
+
+        (new \ReflectionMethod(PublishWatchdogCommand::class, 'alertFor'))
+            ->invoke(new PublishWatchdogCommand, $action, 'stuck', $post);
+
+        $this->assertFalse(Cache::has($dedupKey));
+    }
+
+    public function test_alert_for_claims_once_and_dispatches_when_owner_is_present(): void
+    {
+        $workspace = Workspace::factory()->create();
+        $this->connectTelegramBot($workspace);
+        $post = Post::factory()->for($workspace)->create([
+            'publish_state' => 'running',
+            'publish_claimed_at' => now()->subHours(2),
+        ])->fresh();
+        $dedupKey = sprintf('watchdog:stuck:post:%d:%s', $post->id, now()->format('Y-m-d'));
+        $action = Mockery::mock(SendPublishWatchdogAlertAction::class);
+        $action->shouldReceive('handle')->once();
+
+        $alertFor = new \ReflectionMethod(PublishWatchdogCommand::class, 'alertFor');
+        $command = new PublishWatchdogCommand;
+        $alertFor->invoke($command, $action, 'stuck', $post);
+        $alertFor->invoke($command, $action, 'stuck', $post);
+
+        $this->assertTrue(Cache::has($dedupKey));
     }
 
     /**
