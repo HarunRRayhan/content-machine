@@ -62,13 +62,26 @@ remain documented in `deferred-items.md` and are covered by Linux CI.
 | 01-05-T1 | 05 | 3 | OBS-03, OBS-05 | T-01-10 | Workspace-scoped aggregates; period validated in:today,7,30,90 (V5); D-16 denominator | unit + feature | `./vendor/bin/pest tests/Unit/Actions/Observability/BuildPublishObservabilityActionTest.php tests/Feature/ObservabilityPageTest.php` | ✅ | ✅ green |
 | 01-05-T2 | 05 | 3 | OBS-03 | T-01-09 | Page behind auth+verified+SetCurrentWorkspace; no cross-workspace leak | feature + frontend gates | `./vendor/bin/pest tests/Feature/ObservabilityPageTest.php` + `npm run types:check && npm run lint:check && npm run build` | ✅ | ✅ green |
 | 01-05-T3 | 05 | 3 | OBS-03 | T-01-09 | Home card props workspace-scoped; em-dash null-rate path | feature + frontend gates | `./vendor/bin/pest tests/Feature/DashboardTest.php` + frontend trio | ✅ | ✅ green |
+| 01-06-T1 | 06 | 4 | OBS-03 | T-01-11 | All three Inertia failure channels (`onError`, `onHttpException`, `onNetworkError`) converge on `setLoadFailed(true)`; `onHttpException` returns false to suppress the generic dialog | unit (`node:test`) | `node --test resources/js/pages/observability/reload-options.test.mjs` | ✅ | ✅ green (6/6) |
+| 01-06-T2 | 06 | 4 | OBS-03 | — | Success path stays dim-only; `only:['metrics']` + preserveState/Scroll contract; page consumes the helper and renders the alert from `loadFailed` | unit (`node:test`) + frontend gates | `node --test resources/js/pages/observability/reload-options.test.mjs` + `npm run types:check && eslint && npm run build` | ✅ | ✅ green |
+| 01-07-T1 | 07 | 4 | OBS-02 | T-01-12 | Watchdog resolves owner BEFORE claiming the day key; no-owner detection leaves the key unclaimed (negative control fails on pre-fix order) | feature | `./vendor/bin/pest tests/Feature/Console/PublishWatchdogCommandTest.php` | ✅ | ✅ green |
+| 01-07-T2 | 07 | 4 | OBS-02 | T-01-12 | Owner-present detection claims the D-15 key once and dispatches exactly one alert across repeated same-day runs | feature | `./vendor/bin/pest tests/Feature/Console/PublishWatchdogCommandTest.php` | ✅ | ✅ green |
+| 01-08-T1 | 08 | 4 | OBS-01 | T-01-13 / T-01-14 | `failed()` emits exactly one correlated `finalize(failed)` after the ownership transaction commits; stale/wrong-lease/handoff runs emit nothing; repeated `failed()` is idempotent | unit | `./vendor/bin/pest tests/Unit/Jobs/PublishPostJobTest.php` | ✅ | ✅ green |
+| 01-08-T2 | 08 | 4 | OBS-01, OBS-03 | T-01-14 | Retryable rethrow has no action-level finalize; retry-then-finalize counts as one failed attempt at a 0% rate | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPostActionInstrumentationTest.php` + `tests/Unit/Actions/Observability/BuildPublishObservabilityActionTest.php` | ✅ | ✅ green |
+| 01-08-T3 | 08 | 4 | OBS-02, OBS-03 | T-01-13 | End-to-end: exhaustion → one correlated terminal row → failed bucket → exactly one `watchdog:exhausted` outbox alert | feature (e2e) | `./vendor/bin/pest tests/Feature/PublishExhaustionObservabilityTest.php` | ✅ | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky · manual-only = human checkpoint, not an automated gap*
 
-**Audit result (2026-11-29):** 13 mapped automated test files executed — **71 tests / 630 assertions, all passing**.
-Full suite: **1645 tests, 1642 passed + 3 known platform-only errors** (second clean run; a one-off
-timestamp-ordering flake in `PostsyncerOffTest` on the first run passed on isolated re-run and
-did not recur). Pint `--test`: pass. PHPStan level 7: 0 errors.
+**Audit result (2026-11-29, gap-closure re-audit):** 16 mapped automated test files executed —
+**37 PHP tests / 230 assertions, all green** across the five touched PHP suites (watchdog 11,
+job 11, exhaustion e2e 1, action instrumentation, aggregates) plus **6/6 `node:test` cases** for
+the period-reload helper. Full suite: **1651 tests, 1648 passed + 3 known platform-only errors**
+(symlink ×2, `proc_open(/dev/null)` ×1) — the pre-existing Windows-only trio, no new failures.
+Pint `--test`: pass. PHPStan level 7: 0 errors. `npm run types:check`: exit 0.
+
+*Prior audit (same date, pre-gap-closure, preserved for the record): 13 mapped test files,
+71 tests / 630 assertions green; full suite 1645 tests / 1642 passed + 3 platform-only errors;
+one transient `PostsyncerOffTest` timing flake passed on isolated re-run and did not recur.*
 
 ### Gap Closure Evidence
 
@@ -100,7 +113,10 @@ pre-existing manual checkpoints.
 - [x] `tests/Feature/Console/PublishWatchdogCommandTest.php` + `tests/Feature/Console/PrunePublishEventsCommandTest.php` — watchdog conditions, D-15 dedup, prune boundaries (01-03)
 - [x] `tests/Unit/Support/Observability/PublishErrorContextTest.php` — Sentry context seam with spy binding (01-04 T2)
 - [x] `tests/Unit/Actions/Observability/BuildPublishObservabilityActionTest.php` + `tests/Feature/ObservabilityPageTest.php` — aggregates + page (01-05 T1/T2)
-- [x] All 13 mapped test files present on disk and green; Wave 0 is complete.
+- [x] `resources/js/pages/observability/reload-options.test.mjs` — all three failure channels + success contract (01-06, gap closure)
+- [x] `tests/Feature/Console/PublishWatchdogCommandTest.php` — +2 `alertFor()` recipient-ordering regressions (01-07, gap closure)
+- [x] `tests/Unit/Jobs/PublishPostJobTest.php` + `tests/Feature/PublishExhaustionObservabilityTest.php` (+ action/aggregate assertions) — terminal exhaustion event, dedup, failed bucket, watchdog alert (01-08, gap closure)
+- [x] All 16 mapped test files present on disk and green; Wave 0 is complete.
 
 ---
 
@@ -123,10 +139,15 @@ pre-existing manual checkpoints.
 - [x] Feedback latency < 180s
 - [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** approved 2026-11-29 — Nyquist audit: 13/13 mapped test files green, Wave 0 complete,
-full suite green apart from 3 documented Windows-platform errors; 1 transient timing flake
-re-verified green in isolation and did not recur; 3 behaviors remain manual-only (Sentry end-to-end
-delivery, real Telegram arrival, visual/interaction contract).
+**Approval:** re-approved 2026-11-29 after the gap-closure wave — Nyquist re-audit: 16/16 mapped
+test files green (37 PHP tests / 230 assertions + 6 `node:test` cases), Wave 0 complete, full suite
+1651 tests / 1648 passed apart from the 3 documented Windows-platform errors; Pint, PHPStan level 7
+and `types:check` clean. The three previously flagged behavior gaps now have named automated tests
+(01-06 failure channels, 01-07 watchdog recipient ordering, 01-08 retry-exhaustion accounting).
+3 behaviors remain manual-only (Sentry end-to-end delivery, real Telegram arrival,
+visual/interaction contract).
+*Prior approval (same date, pre-gap-closure, preserved): 13/13 mapped files green, Wave 0 complete,
+1 transient `PostsyncerOffTest` timing flake re-verified green in isolation and did not recur.*
 
 ---
 
@@ -137,3 +158,14 @@ delivery, real Telegram arrival, visual/interaction contract).
 | Gaps found | 4 |
 | Resolved | 3 |
 | Escalated | 1 |
+
+## Validation Audit 2026-11-29 (gap-closure re-audit)
+
+| Metric | Count |
+|---|---|
+| Gaps found | 0 |
+| Resolved | 0 |
+| Escalated | 0 |
+
+Three new gap-closure tasks (01-06/07/08) were added to the Per-Task Map and verified green; no
+gaps remained to resolve or escalate.

@@ -11,8 +11,9 @@ created: "2026-11-29"
 # Phase 01 — Security
 
 > Per-phase security contract: threat register, accepted risks, and audit trail.
-> Verified from the plan-time threat registers in all five PLAN.md files (01-01 … 01-05)
+> Verified from the plan-time threat registers in all eight PLAN.md files (01-01 … 01-08)
 > against the implemented code; no SUMMARY.md `## Threat Flags` sections were present.
+> Re-audited 2026-11-29 after the gap-closure wave added T-01-11 … T-01-14.
 
 ---
 
@@ -30,6 +31,9 @@ created: "2026-11-29"
 | app `.env` → Railway deployment | The DSN is an app-runtime credential, distinct from `.secrets/` infra tokens (ADR-0002) | Empty example key only; real DSN set in Railway app env |
 | browser (user) → dashboard route | Unauthenticated/unverified requests and manipulated `?period=` cross into workspace-scoped aggregates | Validated scalar period; workspace-scoped SQL |
 | workspace A session → workspace B data | Cross-tenant read is blocked by the middleware chain and explicit `workspace_id` scoping | No cross-workspace event rows in props or aggregates |
+| browser (period reload) → inline error state | HTTP/network/validation failures cross from Inertia into the observability page's `loadFailed` state | Static UI-SPEC copy only — no response body, exception text or headers; plain React text, no `dangerouslySetInnerHTML` |
+| scheduler recipient resolution → watchdog day-key claim | Owner lookup crosses before the atomic D-15 dedup key is consumed | No recipient ⇒ no key claimed; happy path keeps day key + outbox `logical_key` dedup |
+| queue worker `failed()` hook → publish_events | Retry-exhaustion context crosses into the observability store after the ownership transaction commits | Whitelisted correlation ids only; same-run existence guard blocks duplicate/foreign terminal rows |
 
 ---
 
@@ -48,6 +52,10 @@ created: "2026-11-29"
 | T-01-08 | Denial of Service | Sentry quota exhaustion silencing OBS-04 | low | accept | Accepted risk recorded in the Accepted Risks Log (plan 01-04 disposition; tracing off, SDK-default error sampling, DSN-unset inert mode, publish log channel as forensic floor). | closed |
 | T-01-09 | Information Disclosure | /dashboard/observability cross-workspace exposure | high | mitigate | Route inside the existing `auth` + `verified` + `SetCurrentWorkspace` group; controller `abort_if` workspace guard; all three aggregate queries scope `workspace_id` explicitly; isolation tests prove workspace B's events never reach workspace A's props or numbers. No /api/v1 or MCP surface added. | closed |
 | T-01-10 | Tampering | ObservabilityPeriodRequest period parameter | low | mitigate | Server-side FormRequest `in:today,7,30,90` with default `7`; unknown values normalized to null so a GET load degrades to the documented default without reaching the aggregate query (ASVS V5). | closed |
+| T-01-11 | Information Disclosure | Observability metrics failure state (`reload-options.ts` + inline alert) | low | mitigate | `buildPeriodReloadOptions()` converges `onError`/`onHttpException`/`onNetworkError` onto one `loadFailed` setter; `onHttpException` returns `false` only (suppresses the generic dialog, fabricates no success). The alert at `index.tsx:137-155` renders static UI-SPEC copy via plain React text — no response body, exception text, headers or `dangerouslySetInnerHTML`. Six `node:test` cases prove the wiring. | closed |
+| T-01-12 | Denial of Service (operator attention) | `PublishWatchdogCommand::alertFor` dedup ordering | high | mitigate | `df6cde6` moves `$workspace`/`$owner` resolution and the no-recipient early return BEFORE `$key`/`$ttl` construction and `Cache::add()`; a recipient-less condition cannot burn the day key, so the next same-day run after an owner appears still alerts. D-15 two-layer dedup preserved; regression test fails on the pre-fix order; command remains observe-only. | closed |
+| T-01-13 | Repudiation | Retry-exhausted publish terminal accounting | high | mitigate | `PublishPostJob::failed()` captures owned context inside the lock transaction and emits exactly one guarded `finalize(outcome: 'failed')` through `PublishEventRecorder` AFTER commit (`1f43e92`), with workspace/content/run/operation/job correlation. The row feeds the success-rate failure bucket and the watchdog exhausted condition; e2e feature test proves `attempts=1, failed=1, rate=0` plus one outbox alert. | closed |
+| T-01-14 | Tampering | Duplicate or foreign `finalize` rows from `failed()` | low | mitigate | Record only when `$recorded === true && $terminalContext !== null` (stale run, wrong lease, succeeded and SocialReins handoff all return early) and no `finalize` row exists for that `publishable_type + id + run_token`; `PublishEventData` whitelist keeps exception messages, bodies and credentials out of the payload (ASVS V7). Dedup/durability tests green. | closed |
 
 *Status: open · closed · open — below high threshold (non-blocking)*
 *Severity: critical > high > medium > low — only open threats at or above workflow.security_block_on count toward threats_open*
@@ -70,11 +78,20 @@ created: "2026-11-29"
 | Audit Date | Threats Total | Closed | Open | Run By |
 |------------|---------------|--------|------|--------|
 | 2026-11-29 | 11 | 11 | 0 | gsd-security-auditor (inline auditor role; no subagent tool in this runtime) |
+| 2026-11-29 (gap-closure re-audit) | 15 | 15 | 0 | gsd-security-auditor (inline auditor role; no subagent tool in this runtime) |
 
-*Verification: plan-time register (5 PLAN.md files), summary threat flags (none), implementation grep/read
-checks at ASVS L1, and the full gate trio. 13 threat-mapped test files plus full suite: 1641/1645
-passed — 3 documented Windows-platform-only failures (symlink ×2, `proc_open(/dev/null)` ×1) and one
-transient DB connection error that passed 25/25 on isolated re-run. Pint: pass. PHPStan level 7: 0 errors.*
+*Verification (gap-closure re-audit): plan-time registers from all 8 PLAN.md files, summary threat flags
+(none), implementation grep/read checks at ASVS L1 (`block_on: high`), and the full gate trio. The four new
+threats T-01-11 … T-01-14 were each traced to their cited code: the failure-channel helper + static alert,
+the reordered `alertFor()` key claim, and `PublishPostJob::failed()`'s post-commit guarded recorder write.
+16 mapped test files green — 37 PHP tests / 230 assertions plus 6/6 `node:test` cases; full suite
+1651 tests / 1648 passed with only the 3 documented Windows-platform-only failures (symlink ×2,
+`proc_open(/dev/null)` ×1). Pint: pass. PHPStan level 7: 0 errors. `types:check`: exit 0.*
+
+*Prior verification (same date, pre-gap-closure, preserved): plan-time register (5 PLAN.md files), summary
+threat flags (none), implementation grep/read checks at ASVS L1, and the full gate trio. 13 threat-mapped
+test files plus full suite: 1641/1645 passed — 3 documented Windows-platform-only failures and one
+transient DB connection error that passed 25/25 on isolated re-run.*
 
 ---
 
@@ -82,7 +99,10 @@ transient DB connection error that passed 25/25 on isolated re-run. Pint: pass. 
 
 - [x] All threats have a disposition (mitigate / accept / transfer)
 - [x] Accepted risks documented in Accepted Risks Log
-- [x] `threats_open: 0` confirmed
+- [x] `threats_open: 0` confirmed (15/15 threats closed, incl. T-01-11 … T-01-14)
 - [x] `status: verified` set in frontmatter
 
-**Approval:** verified 2026-11-29
+**Approval:** SECURED — re-verified 2026-11-29 after the gap-closure wave. No open threats at or
+above `block_on: high`; the two high-severity new threats (T-01-12 watchdog dedup ordering, T-01-13
+terminal accounting) have code + regression-test evidence, and the two low-severity ones (T-01-11,
+T-01-14) are closed at ASVS L1. Threat flags from the three gap-closure SUMMARYs: none.
