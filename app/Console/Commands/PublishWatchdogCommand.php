@@ -287,6 +287,15 @@ class PublishWatchdogCommand extends Command
         string $condition,
         Post|Video $publishable,
     ): void {
+        $workspace = $publishable->workspace;
+        $owner = $workspace?->team?->owner;
+
+        // WR-02: no owner must not consume the day key — otherwise the
+        // condition is suppressed for the rest of the day once one appears.
+        if ($workspace === null || $owner === null) {
+            return;
+        }
+
         $key = sprintf(
             'watchdog:%s:%s:%s:%s',
             $condition,
@@ -297,13 +306,6 @@ class PublishWatchdogCommand extends Command
         $ttl = max(1, (int) now()->diffInSeconds(now()->endOfDay()));
 
         if (! Cache::add($key, true, $ttl)) {
-            return;
-        }
-
-        $workspace = $publishable->workspace;
-        $owner = $workspace?->team?->owner;
-
-        if ($workspace === null || $owner === null) {
             return;
         }
 
