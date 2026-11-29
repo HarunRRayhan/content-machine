@@ -33,19 +33,19 @@ progress:[█░░░░░░░░░] 9%
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-22)
+See: .planning/PROJECT.md (updated 2026-11-30)
 
 **Core value:** Content items reach their connected platforms reliably — and the system can prove it via a measurable publish success rate (PostSyncer/SocialReins)
-**Current focus:** Phase 01 — Publish Observability & Monitoring
+**Current focus:** Phase 2 — Publish Path Decomposition
 
 ## Current Position
 
 Phase: 2 — Publish Path Decomposition
 Plan: Not started
-Status: Executing Phase 01
+Status: Ready to plan
 Last activity: 2026-11-30 — Phase 01 complete, transitioned to Phase 2
 
-Progress: [░░░░░░░░░░] 0%
+Progress: [█░░░░░░░░░] 9%
 
 ## Performance Metrics
 
@@ -92,7 +92,7 @@ Recent decisions affecting current work:
 - [Phase 01]: Watchdog alert recipient is the workspace team owner; fixtures mirror CreateTeamAction's team_user attach because factories skip it and the notification action checks membership before the bot check — QueueTelegramNotificationAction order: membership, then config, then link
 - [Phase 01]: Exhausted-retry condition resolves the newest finalize event per failed content; a failed state column alone can predate a later successful run — Run-level truth for the permanent-failure marker (D-14 condition 2)
 - [Phase 01]: Retention prune deletes strictly created_at < cutoff in bounded 500-row ctid batches; exact-90d boundary row survives (strict <, frozen-clock proven) — D-03 with PostgreSQL bloat control and no raw destructive commands
-- [Phase 01]: Sentry DSN provisioning deferred by user 2026-11-23 — SDK ships inert-by-design (Pitfall 3, silent while SENTRY_LARAVEL_DSN unset); OBS-04 end-to-end delivery is an open follow-up tracked in deferred-items.md + 01-USER-SETUP.md (sentry:test + staging probe remain to run)
+- [Phase 01]: Sentry DSN provisioning deferred by user 2026-11-23, completed locally 2026-11-30 — SDK ships inert-by-design (Pitfall 3, silent while SENTRY_LARAVEL_DSN unset); OBS-04 end-to-end delivery verified locally via real Sentry project (tags workspace_id/publish_stage + publish context confirmed); Railway production env provisioning remains follow-up in deferred-items.md + 01-USER-SETUP.md
 - [Phase 01]: Observability metrics nest under a single 'metrics' prop so the period switch partial-reloads only: ['metrics']; the home card reuses the Action's 7-day numbers as publish_health (snake_case prop convention)
 - [Phase 01]: Unknown ?period= values normalize to the 7-day default in prepareForValidation - GET loads degrade gracefully while the in: rule still guards the aggregate query (T-01-10)
 - [Phase 01]: Outcomes render provider from the event column only (null on finalize rows) - type-only meta line per the UI-SPEC partial edge, no speculative provider derivation
@@ -117,6 +117,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-23T11:57:33.765Z
-Stopped at: Phase 01 complete, ready to plan Phase 2
+Last session: 2026-11-30T02:05:00Z
+Stopped at: Phase 01 complete (UAT 2/2 passed), ready to plan Phase 2
 Resume file: None

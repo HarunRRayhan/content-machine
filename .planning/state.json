@@ -6,7 +6,7 @@
     {
       "number": "1",
       "name": "Publish Observability & Monitoring",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "2",
@@ -61,8 +61,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 1 of 11 · 0% · executing"
+    "label": "Advance to the next step (plan phase 2)",
+    "reason": "Phase 2 of 11 — needs a plan"
   },
-  "updated_at": "2026-11-29T09:54:55.681Z"
+  "updated_at": "2026-11-29T20:02:54.364Z"
 }

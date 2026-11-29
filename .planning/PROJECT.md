@@ -38,12 +38,12 @@ and defended by tests.
 - ✓ Workspace-token API v1 (scratchpad, ideas, videos, posts, media, publishing, recovery) + MCP JSON-RPC server
 - ✓ AI provider fallback chains, Pexels stock search, Google Drive OAuth import
 - ✓ Fortify auth, teams/workspaces/invites, Railway deploy, CI (pint/prettier/eslint/tsc/phpstan L7/pest)
+- ✓ Publish observability: structured logging, stuck-publish watchdog, success-rate reporting, error tracking (OBS-01..05) — Phase 01
 
 ### Active
 
 <!-- Current scope — the publish-path hardening milestone. Detail in REQUIREMENTS.md. -->
 
-- [ ] Publish observability: structured logging, stuck-publish watchdog, success-rate reporting, error tracking (OBS-01..05)
 - [ ] Publish path decomposition: god-class extraction, shared post/video publish-state concern, client interfaces (ARCH-01..04)
 - [ ] Publish progress normalization + throughput: per-group table, bounded provider waits, rate-limit fairness, per-group fan-out (PUB-01..04)
 - [ ] Guardrails: PostSyncer↔SocialReins routing matrix tests, one routing source of truth, workspace-scope guard, MCP error paths (SAFE-01..04)
@@ -136,4 +136,4 @@ approval workflow, video publishing, stock photography. Not covered: everything 
 </decisions>
 
 ---
-*Last updated: 2026-11-22 after project initialization from ingest (new-project-from-ingest)*
+*Last updated: 2026-11-30 after Phase 01 (publish observability & monitoring)*

@@ -18,8 +18,10 @@
   `php -d memory_limit=4G ./vendor/bin/pest` (1603/1606 — only the 3 platform failures
   above). Run long suites on this machine with a raised memory limit.
   status: open
-- Sentry end-to-end delivery unverified — SENTRY_LARAVEL_DSN not provisioned (plan 01-04
-  Task 3 checkpoint deferred by user 2026-11-23). Code shipped inert-by-design (Pitfall 3:
-  SDK silent while the DSN is unset); provisioning steps + verification commands are in
-  01-04-PLAN.md Task 3 and 01-USER-SETUP.md. OBS-04 end-to-end = human follow-up.
-  status: open
+- Sentry end-to-end delivery — SENTRY_LARAVEL_DSN deferred at the plan 01-04 Task 3
+  checkpoint (2026-11-23), provisioned locally 2026-11-30. Verified in the real Sentry
+  project: sentry:test event + publish-context probe with workspace_id/publish_stage
+  tags and publish context (content/job/operation/run ids). Local PHP CLI needed
+  curl.cainfo + openssl.cafile pointing at Git's ca-bundle.crt (Windows TLS trust).
+  Railway production env provisioning remains a follow-up (01-USER-SETUP.md).
+  status: resolved locally; Railway prod env open
