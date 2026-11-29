@@ -81,7 +81,28 @@ Plans:
   2. PostSyncer/SocialReins clients are injected via `app/Contracts` interfaces, and publish-path tests fake the interface instead of the HTTP layer
   3. `PublishPostAction` and `PublishVideoAction` are orchestrators over extracted collaborators under `app/Support/Postsyncer/`, with the full Postsyncer Pest suites green after each extraction
   4. After every change, the duplicate-delivery guard and the fail-closed plan-hash check still hold (dedicated tests pass)
-**Plans**: TBD
+**Plans**: 5 plans
+
+Plans:
+**Wave 1**
+- [ ] 02-01-PLAN.md — Golden publish baseline + named ARCH-04 invariants before any extraction
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 02-02-PLAN.md — Two narrow client contracts, factories and stateless worker-safe provider bindings
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 02-03-PLAN.md — Inject contracts into publish Actions; add interface-faked tests alongside HTTP fakes
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 02-04-PLAN.md — Extract one path-aware PublishState for post and video (hash checks staged)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 02-05-PLAN.md — Extract PlanReconciler (sole final hash owner) and MediaResolution; thin orchestrators
+
+**Cross-cutting constraints:** <!-- gsd:generated -->
+- After each extraction PR, the two adjacent states (before vs after) produce the same observable publish outcome; PublishPathGoldenTest passes unchanged after every PR (ARCH-01 adjacency edge, D-17/D-20)
+- A duplicate delivery immediately after finalize is a no-op on both paths; no second public group is created; PublishInvariantsTest names this case (ARCH-04 adjacency edge)
+- Run-token comparison stays hash_equals on the exact string and plan hash stays byte-identical canonical JSON; golden plan-drift scenario fails closed on any change (ARCH-02 precision edge)
 
 ### Phase 3: Publish Progress & Throughput
 **Goal**: Publish progress is normalized and queryable, and a publish no longer monopolizes workers — publish volume scales without duplicating deliveries
