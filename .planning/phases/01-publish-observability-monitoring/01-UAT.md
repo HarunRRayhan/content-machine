@@ -3,7 +3,7 @@ status: testing
 phase: 01-publish-observability-monitoring
 source: [01-VERIFICATION.md]
 started: 2026-11-29T10:30:00Z
-updated: 2026-11-29T10:30:00Z
+updated: 2026-11-29T14:45:00Z
 ---
 
 ## Current Test
@@ -22,15 +22,31 @@ result: [pending]
 
 ### 2. Rendered UI/interaction pass (UI-SPEC D7)
 expected: Visual/interaction pass on /dashboard/observability and the dashboard home Publish health card — exact copy, 60%-opacity partial reload on period switch, stacked bar proportions, semantic pills, one-line ellipsis truncation, zero-attempt em dash, dark-mode contrast, and 4-across card flow. After the gap fix, forcing a 500 or network failure on a period switch must show the inline 'Could not load publish metrics.' alert with a working Retry control instead of a silent page.
-result: [pending]
+result: issue
+reported: "Automated Playwright run verified: exact UI-SPEC copy and zero-state em dash; 75%/25% stacked bar and 3/1/2/1 counts; Succeeded/Failed semantic pills and human IDs; 60%-opacity partial reload on period switch (opacity 0.6 while is-reloading); dark-mode contrast (bg rgb(23,19,15), text rgb(244,235,221)); 4-across dashboard card grid (4 x 286.5px); forced HTTP 500 shows 'Could not load publish metrics.' + Retry, and Retry recovers. FAIL: one-line ellipsis truncation — a 104-char outcome title renders on 2 lines in `.obs-outcome-main` (white-space: normal, overflow: visible, text-overflow: clip), violating 01-UI-SPEC.md long-text rule."
+severity: cosmetic
 
 ## Summary
 
 total: 2
 passed: 0
-issues: 0
-pending: 2
+issues: 1
+pending: 1
 skipped: 0
 blocked: 0
 
 ## Gaps
+
+- gap_id: G-01-2
+  truth: "Outcome-list titles truncate at one line with CSS ellipsis (01-UI-SPEC.md long-text rule)."
+  status: failed
+  reason: "Playwright measured a 104-char outcome title in `.obs-outcome-main` rendering at 2 lines (41px at 24px line-height) with white-space: normal, overflow: visible, text-overflow: clip."
+  severity: cosmetic
+  test: 2
+  artifacts:
+    - path: "resources/css/studio.css"
+      issue: ".studio-page .obs-outcome-main does not set nowrap/overflow hidden/ellipsis."
+    - path: "resources/js/pages/observability/index.tsx"
+      issue: "Outcome title span carries only the obs-outcome-main class; no truncate utility."
+  missing:
+    - "Apply one-line truncation with CSS ellipsis to `.obs-outcome-main` and add a title attribute carrying the full value."
