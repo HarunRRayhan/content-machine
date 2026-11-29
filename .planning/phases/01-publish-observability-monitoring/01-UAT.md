@@ -1,24 +1,21 @@
 ---
-status: testing
+status: complete
 phase: 01-publish-observability-monitoring
 source: [01-VERIFICATION.md]
 started: 2026-11-29T10:30:00Z
-updated: 2026-11-29T14:45:00Z
+updated: 2026-11-29T19:58:25.714Z
 ---
 
 ## Current Test
 
-number: 1
-name: Sentry end-to-end delivery (OBS-04)
-expected: |
-  A Sentry issue is delivered with the workspace and content/job/operation/run identifiers; see 01-USER-SETUP.md for the exact steps and the documented per-queue capture fallback.
-awaiting: user response
+[testing complete]
 
 ## Tests
 
 ### 1. Sentry end-to-end delivery (OBS-04)
 expected: Provision Sentry (org + Laravel project), set SENTRY_LARAVEL_DSN in Railway app env per ADR-0002, redeploy, run `php artisan sentry:test`, trigger a publish-path probe exception and one real publish, and confirm the issue carries workspace_id/publish_stage tags plus the publish context. A Sentry issue is delivered with the workspace and content/job/operation/run identifiers; see 01-USER-SETUP.md for the exact steps and the documented per-queue capture fallback.
-result: [pending]
+result: pass
+user_confirmation: "CONFIRMED in Sentry UI (local env, event e4e0bae9): issue 'UAT-PUBLISH-CONTEXT-PROBE-20261130' carries tags workspace_id=8 and publish_stage=finalize, and Contexts > publish contains content_id=11, content_type=App\\Models\\Post, job_id=job-uat, operation_id=op-uat, run_token=[Filtered by Sentry PII setting], workspace_id=8. sentry:test issue also confirmed with 2 events."
 local_probe: "PASS — SDK 4.31.0 delivered a captured exception to a local Sentry-compatible sink with DSN set inline; envelope contained tags workspace_id=8, publish_stage=finalize and publish context {workspace_id:8, content_id:11, content_type:App\\Models\\Post, job_id:job-uat, operation_id:op-uat, run_token:run-uat}."
 user_cli_probe: "PASS — user ran plain `php artisan sentry:test` from the local dev machine with the real DSN configured; output: 'DSN discovered from Laravel config or `.env` file! Sending test event.. Test event sent with ID: 7ddc61c81c0d4da0a9125da86b4f4f43'. Publish-path probe exception and publish-context probe were also sent (event IDs 67d2fbf67a3d4213800a2d65afdca3eb for context probe). Awaiting confirmation of the issue in the Sentry UI."
 
@@ -31,9 +28,9 @@ severity: cosmetic
 ## Summary
 
 total: 2
-passed: 0
+passed: 1
 issues: 1
-pending: 1
+pending: 0
 skipped: 0
 blocked: 0
 
