@@ -5,6 +5,7 @@ namespace Tests\Unit\Jobs;
 use App\Actions\Postsyncer\PublishPostAction;
 use App\Jobs\PublishPostJob;
 use App\Models\Post;
+use App\Models\PublishEvent;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Mockery;
 use RuntimeException;
@@ -129,6 +130,88 @@ class PublishPostJobTest extends TestCase
             $progressBeforeFailure['current']['group_key'],
             $post->publish_progress['current']['group_key'],
         );
+    }
+
+    public function test_failed_job_emits_one_finalize_failed_event_after_commit(): void
+    {
+        $runToken = 'run-exhausted';
+        $operationId = 'operation-42';
+        $leaseId = '72d9c4a1-58b0-4be7-95c0-a1d2227d2f22';
+        $post = Post::factory()->create([
+            'publish_state' => 'running',
+            'publish_lease_id' => $leaseId,
+            'publish_claimed_at' => now()->subSeconds(30),
+            'publish_progress' => [
+                'version' => 1,
+                'operation_id' => $operationId,
+                'run_token' => $runToken,
+                'options' => [],
+                'plan_hash' => null,
+                'planned_groups' => [],
+                'completed_groups' => [],
+                'current' => null,
+                'state' => 'running',
+            ],
+        ]);
+
+        (new PublishPostJob($post, [], $runToken, $operationId, $leaseId))->failed(
+            new RuntimeException('retry budget exhausted'),
+        );
+
+        $events = PublishEvent::query()
+            ->where('publishable_type', Post::class)
+            ->where('publishable_id', $post->getKey())
+            ->where('stage', 'finalize')
+            ->get();
+        $this->assertCount(1, $events);
+
+        $event = $events->firstOrFail();
+        $this->assertSame('failed', $event->payload['outcome']);
+        $this->assertSame($post->workspace_id, $event->workspace_id);
+        $this->assertSame($post->getKey(), $event->publishable_id);
+        $this->assertSame($runToken, $event->run_token);
+        $this->assertSame($operationId, $event->operation_id);
+        // Outside a queue worker there is no underlying job uuid: the row is
+        // still queryable via operation/run ids, with no fabricated job id.
+        $this->assertNull($event->job_id);
+        $this->assertGreaterThan(0, $event->duration_ms);
+
+        // A repeated failed() is idempotent: the first call cleared the lease,
+        // so the second instance exercises the same-run finalize dedup guard.
+        (new PublishPostJob($post, [], $runToken, $operationId, $leaseId))->failed(
+            new RuntimeException('repeat exhaustion'),
+        );
+        (new PublishPostJob($post, [], $runToken))->failed(
+            new RuntimeException('repeat exhaustion without lease'),
+        );
+
+        $this->assertSame(1, PublishEvent::query()->where('stage', 'finalize')->count());
+        $this->assertSame(1, PublishEvent::query()->count());
+        $this->assertSame('failed', $post->fresh()->publish_state);
+    }
+
+    public function test_stale_failed_job_emits_no_finalize_event(): void
+    {
+        $post = Post::factory()->create([
+            'publish_state' => 'queued',
+            'publish_progress' => [
+                'version' => 1,
+                'operation_id' => 'operation-1',
+                'run_token' => 'new-run',
+                'options' => [],
+                'plan_hash' => null,
+                'planned_groups' => [],
+                'completed_groups' => [],
+                'current' => null,
+                'state' => 'queued',
+            ],
+            'publish_error' => null,
+        ]);
+
+        (new PublishPostJob($post, [], 'old-run'))->failed(new RuntimeException('stale failure'));
+
+        $this->assertSame(0, PublishEvent::query()->where('stage', 'finalize')->count());
+        $this->assertSame(0, PublishEvent::query()->count());
     }
 
     public function test_stale_failed_job_does_not_overwrite_the_new_run(): void

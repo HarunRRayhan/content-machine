@@ -277,6 +277,10 @@ class PublishPostActionInstrumentationTest extends TestCase
         $this->assertSame('claim', $stages[0]);
         $this->assertContains('checkpoint', $stages);
         $this->assertNotContains('finalize', $stages);
+        // WR-03: a retryable rethrow intentionally has no action-level
+        // finalize. The terminal twin is emitted by PublishPostJob::failed()
+        // once the queue worker's tries are exhausted — not here.
+        $this->assertSame(0, PublishEvent::query()->where('stage', 'finalize')->count());
         $this->assertSame('retry', $stages[count($stages) - 1]);
 
         $contexts = $this->publishEventContexts();
