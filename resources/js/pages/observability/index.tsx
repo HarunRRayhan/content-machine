@@ -4,6 +4,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { home } from '@/routes/dashboard';
 import { index } from '@/routes/dashboard/observability';
+import { buildPeriodReloadOptions } from './reload-options';
 
 type Outcome = {
     id: number;
@@ -92,20 +93,11 @@ export default function Observability({ metrics }: PageProps) {
     // keeps the layout mounted (dimmed to 60%, no skeleton swap).
     function switchPeriod(period: string) {
         setLoadFailed(false);
+        const url = index.url({ query: { period } });
         router.get(
-            index.url({ query: { period } }),
+            url,
             {},
-            {
-                only: ['metrics'],
-                preserveState: true,
-                preserveScroll: true,
-                onStart: () => setReloading(true),
-                onFinish: () => setReloading(false),
-                onError: () => {
-                    setReloading(false);
-                    setLoadFailed(true);
-                },
-            },
+            buildPeriodReloadOptions(url, setReloading, setLoadFailed),
         );
     }
 
