@@ -633,27 +633,31 @@ Video has **no** `publish_claimed_at`/`publish_lease_id` property or cast: its p
 | A5 | Moving `canonicalJson`/`groupKey` into a collaborator preserves byte-identical hash output | Pitfall 8 | In-flight publishes fail closed; golden plan-drift tests catch it |
 | A6 | The golden suite can be captured without any source change, purely by adding tests against current behavior | Pattern 3 / D-17 | If a needed assertion requires a new seam, the "PR 0 = tests only" sequencing must be adjusted |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **What is the exact contract surface that reconciles per-workspace config with constructor injection and direct `new` construction?**
    - What we know: clients require per-workspace config at construction [VERIFIED: PostsyncerClient.php:39-49; SocialreinsClient.php:21-30]; Actions derive config from the publishable in `handle()` [VERIFIED: PublishPostAction.php:117]; the existing provider binding is request-scoped and aborts on workers [VERIFIED: AppServiceProvider.php:47-52]; direct test construction passes only the planner [VERIFIED: PublishPostActionTest.php:88].
    - What's unclear: whether D-10's "constructor-injected into the Actions" means a bound stateless factory whose method accepts config, or a bound configured client resolved per call.
    - Recommendation: decide the signature first (Pattern 2 proposal), then write the contracts PR; keep it inside D-10/D-11 discretion. `[ASSUMED]`
+   - RESOLVED: Adopt Pattern 2 — two narrow, stateless factory-style contracts bound in `AppServiceProvider` with no `CurrentWorkspace` lookup, plus concrete constructor defaults on the publish Actions so `new PublishPostAction(new PostPublishPlanner(...))` keeps working. Exact method names are planner discretion within D-10/D-11: `forConfig(PostsyncerConfig $config, ...)` on `PostsyncerClientContract` and `forLanguage(SocialreinsConfig $config, string $language)` on `SocialreinsClientContract`, both returning the contract type. Config is derived from the publishable's workspace inside `handle()`.
 
 2. **Does `PublishState` also own `planMetadata`/`canonicalJson`/`groupKey`, or do those stay with the planners until the plan-reconciliation extraction?**
    - What we know: both Actions contain identical `planMetadata` bodies [VERIFIED: excerpts above] and near-identical canonicalization helpers [VERIFIED: PublishPostAction.php:4051-4071; PublishVideoAction.php:2465-2496].
    - What's unclear: D-13 says "extract shared publish state first; media resolution and plan reconciliation follow," which implies plan helpers may land in a later PR.
    - Recommendation: move only guard/lease/checkpoint/run-token methods into `PublishState` in PR 2; leave `planMetadata`/`canonicalJson` with the planners until the plan-reconciliation PR, but ensure every hash comparison site is inventoried now (Pitfall 2). `[ASSUMED]`
+   - RESOLVED: Move only the duplicate guard, lease/run-token checks, checkpoint RMW, and `assertPlanUnchanged` into `PublishState` in the state PR; leave `planMetadata`/`canonicalJson`/`groupKey` with the planners until the plan-reconciliation PR. Inventory every `$progress['plan_hash']` comparison site before the first extraction and keep the named fail-closed test green at every PR (Pitfall 2).
 
 3. **How far does PR 3+ decomposition go — separate media-resolution and plan-reconciliation collaborators, or one combined collaborator?**
    - What we know: D-13 names both, and existing `MediaUrlResolver` already exists as a collaborator [VERIFIED: file exists]; `LegacyPublishProgress` exists for legacy repair [VERIFIED: LegacyPublishProgress.php:5-50].
    - What's unclear: whether the plan-reconciliation collaborator subsumes the `reconcile*` public methods or only their hash checks.
    - Recommendation: one collaborator per responsibility (media resolution, plan reconciliation), preserving the public `reconcile*` entry points on the Actions. `[ASSUMED]`
+   - RESOLVED: One collaborator per responsibility — `PlanReconciler` owns plan hashing plus drift/create/media-absent reconciliation, and a media-resolution collaborator relocates existing `MediaUrlResolver` call sites behind the orchestrator rather than reimplementing them. The Actions keep their public `reconcile*` entry points unchanged.
 
 4. **Should the existing `Http::fake` suites be migrated to interface fakes in this phase, or only supplemented?**
    - What we know: 102 `Http::fake` occurrences in two suites [VERIFIED: this session]; D-19 says "add interface-faked tests alongside" and "migrate incrementally."
    - What's unclear: how many of the 102 to migrate before the phase is considered complete.
    - Recommendation: migrate only the suites touched by each extraction; leave the rest green and faked at HTTP until a later phase. `[ASSUMED]`
+   - RESOLVED: Supplement only. Add interface-faked tests for each extraction's touched publish suite (post, video, SocialReins) and leave the remaining `Http::fake` sites green and unchanged; a big-bang rewrite is out of scope for Phase 2 (D-19, Pitfall 6).
 
 ## Environment Availability
 
