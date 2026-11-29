@@ -1,7 +1,8 @@
 ---
 phase: 01-publish-observability-monitoring
-reviewed: 2026-11-29T08:27:41Z
+reviewed: 2026-11-29T10:35:00Z
 depth: standard
+review_round: 2
 files_reviewed: 29
 files_reviewed_list:
   - app/Actions/Postsyncer/PublishPostAction.php
@@ -36,8 +37,8 @@ files_reviewed_list:
 findings:
   critical: 0
   warning: 3
-  info: 1
-  total: 4
+  info: 3
+  total: 6
   necessity: 0
 status: issues_found
 ---
@@ -92,5 +93,59 @@ Reviewed the phase's production source scope (publish-path instrumentation, the 
 ---
 
 _Reviewed: 2026-11-29T08:27:41Z_
+_Reviewer: the agent (gsd-code-reviewer), executed inline — no subagent tool available in this runtime_
+_Depth: standard_
+
+## Round 2: gap-closure re-review (2026-11-29T10:35:00Z)
+
+**Reviewed:** 2026-11-29T10:35:00Z
+**Depth:** standard
+**Round-2 files reviewed (10):**
+
+- resources/js/pages/observability/index.tsx
+- resources/js/pages/observability/reload-options.ts
+- resources/js/pages/observability/reload-options.test.mjs
+- app/Console/Commands/PublishWatchdogCommand.php
+- tests/Feature/Console/PublishWatchdogCommandTest.php
+- app/Jobs/PublishPostJob.php
+- tests/Unit/Jobs/PublishPostJobTest.php
+- tests/Unit/Actions/Postsyncer/PublishPostActionInstrumentationTest.php
+- tests/Unit/Actions/Observability/BuildPublishObservabilityActionTest.php
+- tests/Feature/PublishExhaustionObservabilityTest.php
+
+**Commits reviewed:** 1015195, 15617fa (WR-01); df6cde6, ad84d42 (WR-02); 1f43e92, 2d28d63, 35311c3 (WR-03).
+
+**Status:** issues_found — all three prior warnings are verified fixed in code; two new Info items were found. No new Critical or Warning.
+
+**Verification evidence:** targeted Pest 37/37; full Pest 1648/1651 with only the three pre-existing Windows-only failures (symlink permission ×2, `/dev/null` proc_open ×1); `node --test` 6/6; `tsc --noEmit` clean; scoped ESLint/Prettier and Pint --test clean. Review is advisory; no source files were modified.
+
+### Verification of prior findings
+
+- **WR-01 — RESOLVED (1015195 + 15617fa).** `buildPeriodReloadOptions()` wires `onError`, `onHttpException` and `onNetworkError` to the same `setLoadFailed(true)` / `setReloading(false)` pair; `onHttpException` returns `false`, which suppresses Inertia's generic dialog at `@inertiajs/core/dist/index.js:2904` and `:2972`. Verified against the installed core dispatch: HTTP exceptions (`:2899-2909` / `:2968-2977`) reach `onHttpException`, validation errors reach `onError` (`:2923-2928`), transport failures reach `onNetworkError` (`:3424`), and `finally { this.finish() }` (`:3433-3434`) still clears the dim state. The page passes the helper at `index.tsx:97-101` and renders the alert from `loadFailed` at `:137-155`.
+- **WR-02 — RESOLVED (df6cde6 + ad84d42).** `alertFor()` now resolves `$publishable->workspace` and `->team->owner` and returns before `Cache::add()` when either is missing (`PublishWatchdogCommand.php:290-297`); the key claim is at `:299-310`, followed by `handle()` at `:312`. The no-owner test asserts `Cache::has($dedupKey) === false` and no dispatch; the happy-path test asserts one claim and one dispatch across two same-day invocations.
+- **WR-03 — RESOLVED (1f43e92 + 2d28d63 + 35311c3).** `PublishPostJob::failed()` captures the terminal context inside its locked ownership transaction (`:105-211`) and calls `recordTerminalFailure()` only after commit (`:216-218`), emitting exactly one `PublishEventData::finalize(outcome: 'failed')` through the recorder seam (`:277-300`) with workspace/publishable/run/operation ids and claim-to-now duration. The same-run finalize existence check prevents duplicates; stale, succeeded, SocialReins-handoff and non-owner runs return early and emit nothing. Tests prove one correlated row (including repeated `failed()`), no action-level finalize on a retryable rethrow, and the end-to-end chain terminal row → failed metric bucket → one `watchdog:exhausted` outbox alert.
+- **IN-01 — STILL OPEN.** `PublishEventRecorder::record()` still calls `Log::channel('publish')->info()` at `app/Support/Observability/PublishEventRecorder.php:43` outside the swallow discipline. Unchanged by the gap-closure commits; remains Info.
+
+## Info
+
+### IN-02: Unused `url` argument in `buildPeriodReloadOptions`
+
+**File:** `resources/js/pages/observability/reload-options.ts:26-34`
+
+**Issue:** The helper accepts `url: string` and immediately discards it with `void url;`; the returned options carry no URL. Every call site (including `index.tsx:100`) must pass a value that has no effect, which misleads readers into thinking the helper controls navigation. This is dead API surface introduced by the WR-01 fix, with no behaviour impact.
+
+**Fix:** Drop the parameter and call `buildPeriodReloadOptions(setReloading, setLoadFailed)`, or use it for something real. (The tests would need the argument list updated; the "partial-reload contract" assertions stay valid.)
+
+### IN-03: Terminal-failure dedup cannot match a NULL `run_token`
+
+**File:** `app/Jobs/PublishPostJob.php:279-284`
+
+**Issue:** `recordTerminalFailure()` guards duplicates with `->where('run_token', $context['runToken'])`. In SQL a `NULL` run token matches nothing, so when a legacy/no-token job reaches `failed()` (both `runToken` and `effectiveRunToken` null), a repeated `failed()` call can emit a second `finalize(failed)` row and double-count the attempt. Production jobs dispatched through `EnqueuePostPublishAction` always carry a run token, and the added tests cover only token-bearing runs, so exposure is narrow.
+
+**Fix:** Use `whereNull('run_token')` when `$context['runToken'] === null`, otherwise the existing `where()` (and add a no-token dedup test).
+
+---
+
+_Reviewed: 2026-11-29T10:35:00Z_
 _Reviewer: the agent (gsd-code-reviewer), executed inline — no subagent tool available in this runtime_
 _Depth: standard_
