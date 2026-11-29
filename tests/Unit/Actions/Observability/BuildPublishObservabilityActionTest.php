@@ -34,6 +34,26 @@ class BuildPublishObservabilityActionTest extends TestCase
         $this->assertSame(75, $metrics['rate']);
     }
 
+    public function test_a_retry_exhausted_publish_counts_as_one_failed_attempt(): void
+    {
+        $workspace = Workspace::factory()->create();
+        $post = Post::factory()->for($workspace)->create();
+
+        // A retry event alone never enters the success-rate denominator. The
+        // terminal finalize(failed) emitted by PublishPostJob::failed() is
+        // what puts this exhausted publish in the failure bucket (WR-03).
+        $this->retryEvent($workspace, $post);
+        $this->finalizeEvent($workspace, $post, 'failed');
+
+        $metrics = (new BuildPublishObservabilityAction)->handle($workspace, '7');
+
+        $this->assertSame(1, $metrics['attempts']);
+        $this->assertSame(0, $metrics['succeeded']);
+        $this->assertSame(1, $metrics['failed']);
+        $this->assertSame(0, $metrics['rate']);
+        $this->assertSame(1, $metrics['retries']);
+    }
+
     public function test_an_item_that_finalized_twice_counts_once_by_its_newest_event(): void
     {
         $workspace = Workspace::factory()->create();
