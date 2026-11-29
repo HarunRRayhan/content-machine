@@ -3,8 +3,11 @@
 namespace App\Jobs;
 
 use App\Actions\Postsyncer\PublishPostAction;
+use App\Data\Observability\PublishEventData;
 use App\Models\Post;
+use App\Models\PublishEvent;
 use App\Models\TelegramPostRequest;
+use App\Support\Observability\PublishEventRecorder;
 use App\Support\Socialreins\SocialreinsConfig;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -101,7 +104,10 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
 
     public function failed(?Throwable $exception): void
     {
-        $recorded = DB::transaction(function () use ($exception): bool {
+        /** @var array{workspaceId: int, publishableId: int, runToken: ?string, operationId: ?string, durationMs: ?int}|null $terminalContext */
+        $terminalContext = null;
+
+        $recorded = DB::transaction(function () use ($exception, &$terminalContext): bool {
             $post = Post::query()
                 ->whereKey($this->post->getKey())
                 ->lockForUpdate()
@@ -134,9 +140,12 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
                 return false;
             }
 
+            // Capture the claim before forceFill() clears it below: the terminal
+            // event's duration is measured from the durable lease claim.
+            $claimedAt = $post->publish_claimed_at;
             if ($this->leaseId !== null
-                && ($post->publish_claimed_at === null
-                    || $post->publish_claimed_at->isBefore(now()->subSeconds(self::LEASE_SECONDS)))) {
+                && ($claimedAt === null
+                    || $claimedAt->isBefore(now()->subSeconds(self::LEASE_SECONDS)))) {
                 return false;
             }
 
@@ -180,8 +189,33 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
                     ]);
             }
 
+            $rawOperationId = $this->operationId
+                ?? (is_array($progress) ? ($progress['operation_id'] ?? null) : null);
+
+            // Everything the terminal row needs is captured from the locked,
+            // owned post. Only set on the owned path — every early return above
+            // leaves $terminalContext null, so no terminal event is emitted.
+            $terminalContext = [
+                'workspaceId' => (int) $post->workspace_id,
+                'publishableId' => (int) $post->getKey(),
+                'runToken' => $runToken,
+                'operationId' => is_string($rawOperationId) && $rawOperationId !== ''
+                    ? $rawOperationId
+                    : null,
+                'durationMs' => $claimedAt !== null
+                    ? (int) abs($claimedAt->diffInMilliseconds(now()))
+                    : null,
+            ];
+
             return true;
         });
+
+        // D-07: observe only AFTER the ownership transaction committed. This is
+        // the one place that knows every retry was exhausted; stale, skipped
+        // and SocialReins-handoff runs returned false and emit nothing (WR-03).
+        if ($recorded && $terminalContext !== null) {
+            $this->recordTerminalFailure($terminalContext);
+        }
 
         if ($recorded && $exception !== null) {
             report($exception);
@@ -230,6 +264,48 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
             $jobId,
             $attempt,
         );
+    }
+
+    /**
+     * The terminal twin of the action-level retry event: one finalize(failed)
+     * row per exhausted run (WR-03). The same-run existence check makes a
+     * repeated failed() idempotent and prevents an action-level deterministic
+     * finalize from being doubled (T-01-13/T-01-14).
+     *
+     * @param  array{workspaceId: int, publishableId: int, runToken: ?string, operationId: ?string, durationMs: ?int}  $context
+     */
+    private function recordTerminalFailure(array $context): void
+    {
+        $finalizeExists = PublishEvent::query()
+            ->where('publishable_type', Post::class)
+            ->where('publishable_id', $context['publishableId'])
+            ->where('stage', 'finalize')
+            ->where('run_token', $context['runToken'])
+            ->exists();
+
+        if ($finalizeExists) {
+            return;
+        }
+
+        $this->publishEventRecorder()->record(PublishEventData::finalize(
+            workspaceId: $context['workspaceId'],
+            publishableType: Post::class,
+            publishableId: $context['publishableId'],
+            outcome: 'failed',
+            jobId: $this->job?->uuid(),
+            operationId: $context['operationId'],
+            runToken: $context['runToken'],
+            durationMs: $context['durationMs'],
+        ));
+    }
+
+    /**
+     * The single swappable seam for the publish-event write (D-06). Resolved
+     * lazily so no recorder work sits inside a DB transaction (D-07).
+     */
+    private function publishEventRecorder(): PublishEventRecorder
+    {
+        return app(PublishEventRecorder::class);
     }
 
     private function isCurrentRun(Post $post, ?string $runToken = null): bool
