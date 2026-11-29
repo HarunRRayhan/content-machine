@@ -29,7 +29,7 @@ rather than replacing them.
 
 Decimal phases appear between their surrounding integers in numeric order.
 
-- [ ] **Phase 1: Publish Observability & Monitoring** - Every publish outcome is logged, measurable, and alertable; publish success rate is visible in the dashboard
+- [x] **Phase 1: Publish Observability & Monitoring** - Every publish outcome is logged, measurable, and alertable; publish success rate is visible in the dashboard (completed 2026-11-30)
 - [ ] **Phase 2: Publish Path Decomposition** - God-class publish Actions become focused collaborators with shared post/video state and interface-bound clients
 - [ ] **Phase 3: Publish Progress & Throughput** - Normalized per-group progress and bounded provider waits let publishes scale without duplicate deliveries
 - [ ] **Phase 4: Routing & Multi-Tenancy Guardrails** - PostSyncer↔SocialReins routing pinned by matrix tests; workspace scoping enforced by a CI guard
@@ -52,7 +52,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. A publish stuck in queued/running past its lease window is detected and alerts the operator automatically — no silent stuck posts
   3. The dashboard shows publish success rate per period (items successfully published via PostSyncer/SocialReins) with failure and retry/lease-expiry counts alongside
   4. Publish-path exceptions reach an error-tracking service with workspace and content context attached
-**Plans**: 8/8 plans executed
+**Plans**: 8/8 plans complete
 
 Plans:
 - [x] 01-06-PLAN.md
@@ -201,7 +201,7 @@ publishes are observable from day one; 10 needs 6+7+8(+9); 11 needs 8+9.
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Publish Observability & Monitoring | 8/8 | In Progress | - |
+| 1. Publish Observability & Monitoring | 8/8 | Complete    | 2026-11-30 |
 | 2. Publish Path Decomposition | 0/TBD | Not started | - |
 | 3. Publish Progress & Throughput | 0/TBD | Not started | - |
 | 4. Routing & Multi-Tenancy Guardrails | 0/TBD | Not started | - |
