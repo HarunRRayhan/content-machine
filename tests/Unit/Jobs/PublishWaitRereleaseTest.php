@@ -3,6 +3,7 @@
 namespace Tests\Unit\Jobs;
 
 use App\Actions\Postsyncer\PublishPostAction;
+use App\Data\Observability\PublishEventData;
 use App\Jobs\PublishPostJob;
 use App\Models\Post;
 use App\Models\PublishEvent;
@@ -10,6 +11,7 @@ use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\PostsyncerClient;
 use App\Support\Postsyncer\PostsyncerConfig;
+use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishState;
 use App\Support\Postsyncer\PublishWaitException;
 use Illuminate\Contracts\Queue\Job;
@@ -193,5 +195,119 @@ class PublishWaitRereleaseTest extends TestCase
         $this->assertSame(20, $job->tries);
         $this->assertSame([10, 60, 300], $job->backoff);
         $this->assertFalse(class_exists('App\\Jobs\\WaitForPublishJob'));
+    }
+
+    /**
+     * Both sides of the pinned 12 × 30s assumption: poll 12 is still a live
+     * wait and the job re-releases; the checkpoint stays running.
+     */
+    public function test_poll_cap_twelve_still_releases_with_the_surfaced_delay(): void
+    {
+        $this->assertSame(12, PublishState::pollAttemptCap());
+        $post = $this->runningPost();
+        $this->checkpointRow($post, PublishState::pollAttemptCap() - 1);
+
+        $poll = $this->state($post)->incrementPollAttempt($post, 0, 1, 'run-1', 'lease-1', 12);
+
+        $this->assertSame(PublishState::pollAttemptCap(), $poll);
+        $this->assertSame('running', $this->groupRow($post)->state);
+
+        $action = Mockery::mock(PublishPostAction::class);
+        $action->shouldReceive('handle')->once()->andThrow(new PublishWaitException(delaySeconds: 30));
+
+        $queueJob = Mockery::mock(Job::class);
+        $queueJob->shouldReceive('release')->once()->with(30);
+        $queueJob->shouldReceive('uuid')->andReturn('job-cap-12');
+        $queueJob->shouldReceive('attempts')->andReturn(12);
+
+        $job = new PublishPostJob($post, [], 'run-1');
+        $job->setJob($queueJob);
+        $job->handle($action);
+
+        $this->assertSame(0, PublishEvent::query()->where('stage', 'outcome')->count());
+    }
+
+    /**
+     * Poll 13 is the first over the cap: the GROUP becomes uncertain, the
+     * subject's public state is untouched, and there is no automatic reconcile.
+     */
+    public function test_poll_cap_thirteen_marks_the_checkpoint_uncertain_without_a_public_flip(): void
+    {
+        $post = $this->runningPost();
+        $this->checkpointRow($post, PublishState::pollAttemptCap());
+
+        $state = $this->state($post);
+        $poll = $state->incrementPollAttempt($post, 0, 1, 'run-1', 'lease-1', 13);
+
+        $this->assertSame(PublishState::pollAttemptCap() + 1, $poll);
+        $this->assertTrue($state->markCheckpointUncertain($post, 0, 1, 'run-1', 'lease-1'));
+        $this->assertSame('uncertain', $this->groupRow($post)->state);
+        $this->assertSame('running', $post->fresh()->publish_state);
+        $this->assertSame(0, PublishEvent::query()->where('stage', 'finalize')->count());
+    }
+
+    /**
+     * A missing or corrupt counter never resets to zero (D-05 fail closed).
+     */
+    public function test_fail_closed_on_a_missing_or_corrupt_poll_counter(): void
+    {
+        $verbatim = 'PostSyncer publish progress is invalid. Reconcile the post before retrying.';
+        $post = $this->runningPost();
+
+        try {
+            $this->state($post)->incrementPollAttempt($post, 0, 1, 'run-1', 'lease-1');
+            $this->fail('A missing counter row must fail closed.');
+        } catch (PostsyncerException $exception) {
+            $this->assertSame($verbatim, $exception->getMessage());
+        }
+
+        $this->checkpointRow($post, 0);
+        DB::table('publish_groups')
+            ->where('subject_id', $post->getKey())
+            ->update(['poll_attempt' => -1]);
+
+        try {
+            $this->state($post)->incrementPollAttempt($post, 0, 1, 'run-1', 'lease-1');
+            $this->fail('A corrupt counter must fail closed.');
+        } catch (PostsyncerException $exception) {
+            $this->assertSame($verbatim, $exception->getMessage());
+        }
+
+        $this->assertSame(-1, (int) $this->groupRow($post)->poll_attempt);
+        $this->assertSame('running', $post->fresh()->publish_state);
+    }
+
+    /**
+     * One recorder seam for the uncertain outcome: correlation ids survive and
+     * no provider credential or response body leaks into the payload (T-3-08).
+     */
+    public function test_uncertain_outcome_event_is_correlated_and_whitelisted(): void
+    {
+        $post = $this->runningPost();
+        (new PublishEventRecorder)->record(new PublishEventData(
+            workspaceId: $post->workspace_id,
+            publishableType: $post::class,
+            publishableId: (int) $post->getKey(),
+            stage: 'outcome',
+            jobId: 'job-cap-13',
+            operationId: 'operation-wait',
+            runToken: 'run-1',
+            provider: 'postsyncer',
+            payload: [
+                'outcome' => 'uncertain',
+                'reason' => 'poll_cap_reached',
+                'poll_attempt' => PublishState::pollAttemptCap() + 1,
+            ],
+        ));
+
+        $event = PublishEvent::query()->where('stage', 'outcome')->firstOrFail();
+        $this->assertSame('job-cap-13', $event->job_id);
+        $this->assertSame('operation-wait', $event->operation_id);
+        $this->assertSame('run-1', $event->run_token);
+        $this->assertSame($post->getKey(), $event->publishable_id);
+        $this->assertSame('uncertain', $event->payload['outcome']);
+        $serialized = json_encode($event->toArray());
+        $this->assertStringNotContainsString('test-api-key', (string) $serialized);
+        $this->assertStringNotContainsString('Retry-After', (string) $serialized);
     }
 }
