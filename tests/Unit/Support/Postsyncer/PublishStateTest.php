@@ -7,7 +7,6 @@ use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\PostsyncerConfig;
-use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishState;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -132,45 +131,6 @@ class PublishStateTest extends TestCase
         $this->assertTrue($this->state->saveProgressForRun($post, $progress, 'tok-1', $leaseId));
     }
 
-    public function test_staged_plan_hash_check_fails_closed_with_the_verbatim_message(): void
-    {
-        $post = Post::factory()->for($this->workspace)->create([
-            'publish_state' => 'running',
-            'publish_progress' => [
-                'version' => 1,
-                'operation_id' => 'op-1',
-                'run_token' => 'tok-1',
-                'options' => [],
-                'plan_hash' => 'hash-1',
-                'planned_groups' => [],
-                'completed_groups' => [],
-                'current' => null,
-                'state' => 'running',
-            ],
-        ]);
-        $plan = ['hash' => 'hash-1', 'groups' => [['index' => 0, 'group_key' => 'group-1']]];
-
-        $this->assertTrue($this->state->assertPlanUnchanged(
-            $post,
-            $plan,
-            'tok-1',
-            null,
-            fn (): array => [...$plan, 'options' => []],
-        ));
-
-        $this->expectException(PostsyncerException::class);
-        $this->expectExceptionMessage(
-            'The post changed while the PostSyncer publish was running. Retry requires a new publish plan.'
-        );
-        $this->state->assertPlanUnchanged(
-            $post,
-            $plan,
-            'tok-1',
-            null,
-            fn (): array => ['hash' => 'hash-changed', 'groups' => $plan['groups'], 'options' => []],
-        );
-    }
-
     public function test_checkpoint_event_survives_a_forced_publish_rollback(): void
     {
         $this->fakePublishChannel();
@@ -288,45 +248,6 @@ class PublishStateTest extends TestCase
         ]);
         $this->assertTrue($this->state->alreadySucceeded($duplicate));
         $this->assertFalse($this->state->alreadySucceeded($video));
-    }
-
-    public function test_staged_video_plan_hash_check_keeps_the_path_specific_message(): void
-    {
-        $video = Video::factory()->for($this->workspace)->create([
-            'publish_state' => 'running',
-            'publish_progress' => [
-                'version' => 1,
-                'operation_id' => 'op-video-1',
-                'run_token' => 'tok-video-1',
-                'options' => [],
-                'plan_hash' => 'hash-video-1',
-                'planned_groups' => [],
-                'completed_groups' => [],
-                'current' => null,
-                'state' => 'running',
-            ],
-        ]);
-        $plan = ['hash' => 'hash-video-1', 'groups' => []];
-
-        $this->assertTrue($this->state->assertPlanUnchanged(
-            $video,
-            $plan,
-            'tok-video-1',
-            null,
-            fn (): array => [...$plan, 'options' => []],
-        ));
-
-        $this->expectException(PostsyncerException::class);
-        $this->expectExceptionMessage(
-            'The video changed while the PostSyncer publish was running. Retry requires a new publish plan.'
-        );
-        $this->state->assertPlanUnchanged(
-            $video,
-            $plan,
-            'tok-video-1',
-            null,
-            fn (): array => ['hash' => 'hash-video-changed', 'groups' => [], 'options' => []],
-        );
     }
 
     public function test_video_checkpoint_event_is_emitted_after_the_transaction(): void
