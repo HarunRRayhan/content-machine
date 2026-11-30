@@ -81,14 +81,14 @@ Plans:
   2. PostSyncer/SocialReins clients are injected via `app/Contracts` interfaces, and publish-path tests fake the interface instead of the HTTP layer
   3. `PublishPostAction` and `PublishVideoAction` are orchestrators over extracted collaborators under `app/Support/Postsyncer/`, with the full Postsyncer Pest suites green after each extraction
   4. After every change, the duplicate-delivery guard and the fail-closed plan-hash check still hold (dedicated tests pass)
-**Plans**: 1/5 plans executed
+**Plans**: 2/5 plans executed
 
 Plans:
 **Wave 1**
 - [x] 02-01-PLAN.md — Golden publish baseline + named ARCH-04 invariants before any extraction
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 02-02-PLAN.md — Two narrow client contracts, factories and stateless worker-safe provider bindings
+- [x] 02-02-PLAN.md — Two narrow client contracts, factories and stateless worker-safe provider bindings
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 02-03-PLAN.md — Inject contracts into publish Actions; add interface-faked tests alongside HTTP fakes
@@ -223,7 +223,7 @@ publishes are observable from day one; 10 needs 6+7+8(+9); 11 needs 8+9.
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Publish Observability & Monitoring | 8/8 | Complete    | 2026-11-30 |
-| 2. Publish Path Decomposition | 1/5 | In Progress | - |
+| 2. Publish Path Decomposition | 2/5 | In Progress | - |
 | 3. Publish Progress & Throughput | 0/TBD | Not started | - |
 | 4. Routing & Multi-Tenancy Guardrails | 0/TBD | Not started | - |
 | 5. Workspace API Completeness | 0/TBD | Not started | - |
