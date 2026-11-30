@@ -12,6 +12,8 @@ class SocialreinsException extends RuntimeException
         public readonly ?string $errorCode = null,
         /** @var array<mixed> brain's JSON answer, when it gave one (a 409 outcome_unknown lists its targets) */
         public readonly array $body = [],
+        /** Whole seconds a retryable wait should be re-released with, when the client raised it. */
+        public readonly ?int $retryAfter = null,
     ) {
         parent::__construct($message, $status ?? 0);
     }

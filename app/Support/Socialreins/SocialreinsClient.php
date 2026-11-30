@@ -8,6 +8,7 @@ use App\Support\Observability\PublishEventRecorder;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
 /**
@@ -19,6 +20,21 @@ class SocialreinsClient implements SocialreinsClientContract
     /** Set by send() before each call builds its URL. */
     private string $resolved = '';
 
+    /**
+     * PUB-03: the same 36/24 reserved split as PostSyncer, global per provider
+     * behind this client's existing contract (D-13/D-15). Kept local to each
+     * client deliberately — a shared limiter class would be a new seam.
+     */
+    private const BUCKET_WINDOW_SECONDS = 60;
+
+    public const PUBLISH_BUCKET_LIMIT = 36;
+
+    public const SYNC_BUCKET_LIMIT = 24;
+
+    private const PUBLISH_BUCKET_KEY = 'socialreins:publish';
+
+    private const SYNC_BUCKET_KEY = 'socialreins:sync';
+
     public function __construct(
         private readonly SocialreinsConfig $config,
         private readonly string $language,
@@ -28,6 +44,10 @@ class SocialreinsClient implements SocialreinsClientContract
         // the publish Actions pass their recorder + workspace id.
         private readonly ?PublishEventRecorder $recorder = null,
         private readonly ?int $workspaceId = null,
+        // Existing job-class discriminator: zero selects the sync/reconcile
+        // bucket, null or positive the reserved publish bucket. Optional and
+        // last so direct new(...) sites and the container stay source-compatible.
+        protected readonly ?int $rateLimitWaitSeconds = null,
     ) {}
 
     /**
@@ -41,7 +61,64 @@ class SocialreinsClient implements SocialreinsClientContract
         ?PublishEventRecorder $recorder = null,
         ?int $workspaceId = null,
     ): SocialreinsClientContract {
-        return new self($config, $language, $recorder, $workspaceId);
+        // Carry the caller's job-class discriminator forward so a sync client
+        // stays in the sync bucket after derivation (D-15).
+        return new self($config, $language, $recorder, $workspaceId, $this->rateLimitWaitSeconds);
+    }
+
+    /**
+     * Reserve one slot from this client's global provider bucket. Only the
+     * provider and the job-class discriminator select the key — never a
+     * workspace, set token or language (D-15, T-3-07). The counter lives in the
+     * app cache with a short lock around check-and-increment (T-3-03).
+     */
+    public function reserveBucketSlot(): bool
+    {
+        $sync = $this->rateLimitWaitSeconds === 0;
+        $key = $sync ? self::SYNC_BUCKET_KEY : self::PUBLISH_BUCKET_KEY;
+        $limit = $sync ? self::SYNC_BUCKET_LIMIT : self::PUBLISH_BUCKET_LIMIT;
+        $window = $this->bucketWindow();
+
+        return (bool) Cache::lock($key.':lock', 5)->block(5, function () use ($key, $limit, $window): bool {
+            $state = Cache::get($key);
+
+            if (! is_array($state) || ($state['window'] ?? null) !== $window) {
+                $state = ['window' => $window, 'count' => 0];
+            }
+
+            if ($state['count'] >= $limit) {
+                return false;
+            }
+
+            $state['count']++;
+            Cache::put($key, $state, now()->addSeconds(self::BUCKET_WINDOW_SECONDS));
+
+            return true;
+        });
+    }
+
+    /** Same whole-second floor as the PostSyncer client (D-14). */
+    public function retryDelaySecondsFor(?int $retryAfter): int
+    {
+        return max(1, (int) $retryAfter);
+    }
+
+    /** The fixed 60-second window this reservation belongs to, clock-safe for frozen tests. */
+    private function bucketWindow(): int
+    {
+        $timestamp = now()->getTimestamp();
+
+        return $timestamp - ($timestamp % self::BUCKET_WINDOW_SECONDS);
+    }
+
+    /** Seconds left in the current window, floored at one, for a local bucket wait. */
+    private function bucketRetryAfterSeconds(): int
+    {
+        $timestamp = now()->getTimestamp();
+
+        return $this->retryDelaySecondsFor(
+            self::BUCKET_WINDOW_SECONDS - ($timestamp % self::BUCKET_WINDOW_SECONDS),
+        );
     }
 
     /**
@@ -170,6 +247,22 @@ class SocialreinsClient implements SocialreinsClientContract
         $token = $this->config->token($this->language);
         if ($token === null) {
             throw new SocialreinsException("No SocialReins token is set for {$this->language}.");
+        }
+
+        // D-12/D-14: a spent bucket is a retryable wait with a typed delay,
+        // never a worker sleep and never a direct results assignment. Nothing
+        // reached brain, so the row stays untouched for the next attempt and
+        // the wait is observable through the narrow provider_http event seam.
+        if (! $this->reserveBucketSlot()) {
+            $delay = $this->bucketRetryAfterSeconds();
+            $this->recordProviderHttp($path, 429, $delay);
+
+            throw new SocialreinsException(
+                'SocialReins rate limit reached for this job class. Retry after '.$delay.' seconds.',
+                429,
+                'rate_limit_bucket_exhausted',
+                retryAfter: $delay,
+            );
         }
 
         try {

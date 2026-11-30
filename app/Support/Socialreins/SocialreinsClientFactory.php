@@ -16,9 +16,13 @@ use App\Support\Observability\PublishEventRecorder;
  */
 final class SocialreinsClientFactory extends SocialreinsClient implements SocialreinsClientContract
 {
-    public function __construct()
+    public function __construct(?int $rateLimitWaitSeconds = null)
     {
-        parent::__construct(SocialreinsConfig::fromWorkspace(new Workspace), '');
+        parent::__construct(
+            SocialreinsConfig::fromWorkspace(new Workspace),
+            '',
+            rateLimitWaitSeconds: $rateLimitWaitSeconds,
+        );
     }
 
     /**
@@ -31,6 +35,12 @@ final class SocialreinsClientFactory extends SocialreinsClient implements Social
         ?PublishEventRecorder $recorder = null,
         ?int $workspaceId = null,
     ): SocialreinsClientContract {
-        return new SocialreinsClient($config, $language, $recorder, $workspaceId);
+        return new SocialreinsClient(
+            $config,
+            $language,
+            $recorder,
+            $workspaceId,
+            $this->rateLimitWaitSeconds,
+        );
     }
 }
