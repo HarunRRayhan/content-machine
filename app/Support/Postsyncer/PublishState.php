@@ -20,9 +20,10 @@ use Throwable;
  * (D-01/D-05/D-08). Concrete, path-aware and deliberately NOT a contract or a
  * container binding (D-08). It owns the duplicate-delivery guard, the
  * lease/run-token checks, the `publish_progress` read-modify-write inside a
- * single locked transaction (D-02/D-03), the fail-closed plan-hash comparison
- * (staged here until Plan 05 relocates it to PlanReconciler), and direct
- * recorder emission ONLY after a transaction has returned (D-07).
+ * single locked transaction (D-02/D-03), and direct recorder emission ONLY
+ * after a transaction has returned (D-07). The fail-closed plan-hash check has
+ * been relocated to PlanReconciler, the single final owner (T-2-08); this class
+ * contains no plan-hash comparison.
  *
  * The post and video models are asymmetric: Post has `publish_claimed_at` /
  * `publish_lease_id`, Video does not. Every lease step is therefore guarded by
@@ -211,61 +212,6 @@ final class PublishState
     }
 
     /**
-     * The fail-closed plan snapshot check. This is the SINGLE staged home at
-     * this PR — Plan 05 relocates it to PlanReconciler. The current plan is
-     * computed by the orchestrator (planMetadata stays with the planners until
-     * Plan 05) and passed through $currentPlanFactory so hashing stays
-     * byte-identical and has exactly one owner here.
-     *
-     * @param  array{hash: string, groups: list<array{index: int, group_key: string}>}  $plan
-     * @param  callable(): array{hash: string, groups: list<array{index: int, group_key: string}>, options: array<string, mixed>}  $currentPlanFactory
-     */
-    public function assertPlanUnchanged(
-        Post|Video $subject,
-        array $plan,
-        string $runToken,
-        ?string $leaseId,
-        callable $currentPlanFactory,
-    ): bool {
-        $subject->refresh();
-        if (! self::runTokenMatches($subject->publish_progress, $runToken)
-            || ($subject instanceof Post
-                && $leaseId !== null
-                && ($subject->publish_lease_id !== $leaseId
-                    || ($subject->publish_claimed_at === null
-                        || $subject->publish_claimed_at->isBefore(now()->subSeconds(PublishPostJob::LEASE_SECONDS)))))) {
-            return false;
-        }
-
-        // $subject is refreshed in place above, so the captured orchestrator
-        // closure recomputes the plan from the same fresh model state.
-        $currentPlan = $currentPlanFactory();
-
-        if ($currentPlan['hash'] !== $plan['hash']
-            || $currentPlan['groups'] !== $plan['groups']) {
-            throw new PostsyncerException(
-                ($subject instanceof Post ? 'The post' : 'The video')
-                .' changed while the PostSyncer publish was running. '
-                .'Retry requires a new publish plan.'
-            );
-        }
-
-        $subject->refresh();
-
-        if (! self::runTokenMatches($subject->publish_progress, $runToken)) {
-            return false;
-        }
-
-        if ($subject instanceof Post && $leaseId !== null) {
-            return $subject->publish_lease_id === $leaseId
-                && $subject->publish_claimed_at !== null
-                && $subject->publish_claimed_at->isAfter(now()->subSeconds(PublishPostJob::LEASE_SECONDS));
-        }
-
-        return true;
-    }
-
-    /**
      * @param  array<string, mixed>  $progress
      */
     public static function assertProgressShape(
@@ -425,7 +371,9 @@ final class PublishState
             );
         }
 
-        $existing = self::reconcileStoredPlan($existing, $plan);
+        // Single-owner relocation: the stored plan-hash comparison lives in
+        // PlanReconciler, not here (T-2-08).
+        $existing = PlanReconciler::reconcileStoredPlan($existing, $plan);
 
         self::assertCompletedGroupsBelongToPlan(
             $existing,
@@ -438,48 +386,6 @@ final class PublishState
         $existing['state'] = 'running';
         if (! $this->saveProgressForRun($subject, $existing, $runToken, $leaseId)) {
             return null;
-        }
-
-        return $existing;
-    }
-
-    /**
-     * Staged single home for every `$existing['plan_hash']` comparison reached
-     * from prepareProgress (Plan 05 relocates this with PlanReconciler).
-     *
-     * @param  array<string, mixed>  $existing
-     * @param  array{hash: string, groups: list<array{index: int, group_key: string}>}  $plan
-     * @return array<string, mixed>
-     */
-    private static function reconcileStoredPlan(array $existing, array $plan): array
-    {
-        $storedHash = $existing['plan_hash'] ?? null;
-        $storedGroups = $existing['planned_groups'] ?? null;
-
-        if ($storedHash === null) {
-            if ($storedGroups !== []
-                || self::completedGroups($existing) !== []
-                || ($existing['current'] ?? null) !== null) {
-                throw new PostsyncerException(
-                    'PostSyncer publish progress has no plan metadata. Reconcile it before retrying.'
-                );
-            }
-
-            $existing['plan_hash'] = $plan['hash'];
-            $existing['planned_groups'] = $plan['groups'];
-        } elseif (! is_string($storedHash)
-            || $storedHash !== $plan['hash']
-            || $storedGroups !== $plan['groups']) {
-            if (self::completedGroups($existing) === []
-                && ($existing['current'] ?? null) === null) {
-                $existing['plan_hash'] = $plan['hash'];
-                $existing['planned_groups'] = $plan['groups'];
-            } else {
-                throw new PostsyncerException(
-                    'The publish plan changed since this operation started. '
-                    .'Reconcile the existing PostSyncer posts before retrying.'
-                );
-            }
         }
 
         return $existing;
@@ -615,36 +521,6 @@ final class PublishState
 
             return $unknownOutcome;
         });
-    }
-
-    /**
-     * Generic stored-plan comparison used by the orchestrators' reconciliation
-     * entry points so every `$progress['plan_hash']` check has one home here.
-     *
-     * @param  array<string, mixed>|null  $progress
-     * @param  array<string, mixed>  $plan
-     */
-    public static function planHashMatches(?array $progress, array $plan): bool
-    {
-        return ($progress['plan_hash'] ?? null) === ($plan['hash'] ?? null);
-    }
-
-    /**
-     * @param  array<string, mixed>  $left
-     * @param  array<string, mixed>  $right
-     */
-    public static function planHashesMatch(array $left, array $right): bool
-    {
-        return ($left['hash'] ?? null) === ($right['hash'] ?? null);
-    }
-
-    /**
-     * @param  array<string, mixed>|null  $progress
-     * @param  array<string, mixed>  $plan
-     */
-    public static function planGroupsMatch(?array $progress, array $plan): bool
-    {
-        return ($progress['planned_groups'] ?? null) === ($plan['groups'] ?? null);
     }
 
     /**

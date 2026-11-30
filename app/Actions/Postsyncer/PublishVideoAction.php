@@ -8,6 +8,7 @@ use App\Data\Observability\PublishEventData;
 use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
+use App\Support\Postsyncer\PlanReconciler;
 use App\Support\Postsyncer\PostsyncerClient;
 use App\Support\Postsyncer\PostsyncerClientFactory;
 use App\Support\Postsyncer\PostsyncerConfig;
@@ -334,7 +335,7 @@ class PublishVideoAction
                 $latestGroups = $this->planner->plan($lockedVideo, $latestConfig, $options);
                 $latestPlan = $this->planMetadata($latestConfig, $latestGroups, $options);
 
-                if (! PublishState::planHashesMatch($latestPlan, $plan)
+                if (! PlanReconciler::planHashesMatch($latestPlan, $plan)
                     || $latestPlan['groups'] !== $plan['groups']) {
                     throw new PostsyncerException(
                         'The video changed while the PostSyncer publish was running. '
@@ -672,8 +673,8 @@ class PublishVideoAction
         $index = $current['index'];
         $group = $groups[$index] ?? null;
 
-        if (! PublishState::planHashMatches($progress, $plan)
-            || ! PublishState::planGroupsMatch($progress, $plan)) {
+        if (! PlanReconciler::planHashMatches($progress, $plan)
+            || ! PlanReconciler::planGroupsMatch($progress, $plan)) {
             throw new PostsyncerException(
                 'The stored PostSyncer plan no longer matches this video. Reconcile it before retrying.'
             );
@@ -794,8 +795,8 @@ class PublishVideoAction
         $index = $current['index'];
         $group = $groups[$index] ?? null;
 
-        if (! PublishState::planHashMatches($progress, $plan)
-            || ! PublishState::planGroupsMatch($progress, $plan)) {
+        if (! PlanReconciler::planHashMatches($progress, $plan)
+            || ! PlanReconciler::planGroupsMatch($progress, $plan)) {
             throw new PostsyncerException(
                 'The stored PostSyncer plan no longer matches this video. Reconcile it before retrying.'
             );
@@ -899,8 +900,8 @@ class PublishVideoAction
             $progress['options'],
         );
 
-        if (PublishState::planHashMatches($progress, $currentPlan)
-            && PublishState::planGroupsMatch($progress, $currentPlan)) {
+        if (PlanReconciler::planHashMatches($progress, $currentPlan)
+            && PlanReconciler::planGroupsMatch($progress, $currentPlan)) {
             throw new PostsyncerException('The PostSyncer publish plan has not drifted.');
         }
 
@@ -975,7 +976,7 @@ class PublishVideoAction
                 $this->planner->plan($lockedVideo, $latestConfig, $latestProgress['options']),
                 $latestProgress['options'],
             );
-            if (! PublishState::planHashesMatch($latestPlan, $currentPlan)
+            if (! PlanReconciler::planHashesMatch($latestPlan, $currentPlan)
                 || $latestPlan['groups'] !== $currentPlan['groups']) {
                 throw new PostsyncerException(
                     'The video changed while plan-drift recovery was running.'
@@ -1621,26 +1622,14 @@ class PublishVideoAction
      */
     private function planMetadata(PostsyncerConfig $config, array $groups, array $options): array
     {
-        $plannedGroups = [];
-
-        foreach ($groups as $index => $group) {
-            $plannedGroups[] = [
-                'index' => $index,
-                'group_key' => $this->groupKey($config, $group),
-            ];
-        }
-
-        $normalizedOptions = $this->normalizeOptions($options);
-        $hash = hash('sha256', $this->canonicalJson([
-            'options' => $normalizedOptions,
-            'groups' => $plannedGroups,
-        ]));
-
-        return [
-            'hash' => $hash,
-            'groups' => $plannedGroups,
-            'options' => $normalizedOptions,
-        ];
+        // Byte-identical hashing is owned by PlanReconciler (Pitfall 8). The
+        // video's narrower option normalization is injected unchanged.
+        return PlanReconciler::planMetadata(
+            $config,
+            $groups,
+            $options,
+            $this->normalizeOptions(...),
+        );
     }
 
     /**
@@ -1659,10 +1648,10 @@ class PublishVideoAction
         $video->loadMissing('workspace');
         $config = PostsyncerConfig::fromWorkspace($video->workspace);
 
-        // The fail-closed hash check lives once in PublishState (staged until
-        // Plan 05 relocates it to PlanReconciler). planMetadata stays with the
-        // planner here so hashing remains byte-identical.
-        return (new PublishState($config, $video->workspace, $this->recorder))->assertPlanUnchanged(
+        // PlanReconciler is the single final owner of the fail-closed hash
+        // check (T-2-08). This private entry point only forwards to it, keeping
+        // the verbatim video message and the no-lease-video behavior intact.
+        return (new PlanReconciler)->assertPlanUnchanged(
             $video,
             $plan,
             $runToken,
@@ -2116,29 +2105,7 @@ class PublishVideoAction
      */
     private function canonicalJson(array $value): string
     {
-        return json_encode($this->canonicalValue($value), JSON_THROW_ON_ERROR);
-    }
-
-    private function canonicalValue(mixed $value): mixed
-    {
-        if (! is_array($value)) {
-            return $value;
-        }
-
-        if (array_is_list($value)) {
-            return array_map(
-                fn (mixed $item): mixed => $this->canonicalValue($item),
-                $value,
-            );
-        }
-
-        $canonical = [];
-        foreach ($value as $key => $item) {
-            $canonical[(string) $key] = $this->canonicalValue($item);
-        }
-        ksort($canonical);
-
-        return $canonical;
+        return PlanReconciler::canonicalJson($value);
     }
 
     private function idempotencyKey(string $operationId, int $index, string $groupKey): string
@@ -2154,89 +2121,12 @@ class PublishVideoAction
         PublishGroup $group,
         array $accountOverrides = [],
     ): string {
-        $langConfig = $config->language($group->language);
-        $platformAccounts = $langConfig['platforms'];
-        $accounts = [];
-        $platforms = $group->platforms;
-        sort($platforms);
-
-        foreach ($platforms as $platform) {
-            $platformConfig = is_array($platformAccounts[$platform] ?? null)
-                ? $platformAccounts[$platform]
-                : [];
-            $accounts[$platform] = array_key_exists($platform, $accountOverrides)
-                ? $accountOverrides[$platform]
-                : ($platformConfig['account_id'] ?? null);
-        }
-
-        ksort($accounts);
-
-        return hash('sha256', $this->canonicalJson([
-            'language' => $group->language,
-            'workspace_id' => (string) $group->workspaceId,
-            'platforms' => $platforms,
-            'accounts' => $accounts,
-            'media_urls' => array_map(
-                fn (string $url): string => $this->stableMediaUrl($url),
-                $group->mediaUrls,
-            ),
-            'captions' => $group->captions,
-            'thread_tweets' => $group->threadTweets,
-            'first_comment' => $group->firstComment,
-            'when' => $group->when?->toIso8601String(),
-            'publish_now' => $group->publishNow,
-        ]));
+        return PlanReconciler::groupKey($config, $group, $accountOverrides);
     }
 
     private function stableMediaUrl(string $url): string
     {
-        $parts = parse_url($url);
-
-        if (! is_array($parts)) {
-            return $url;
-        }
-
-        $query = [];
-        if (is_string($parts['query'] ?? null)) {
-            parse_str($parts['query'], $query);
-        }
-
-        $transientKeys = [
-            'expires',
-            'signature',
-            'x-amz-algorithm',
-            'x-amz-credential',
-            'x-amz-date',
-            'x-amz-expires',
-            'x-amz-signedheaders',
-            'x-amz-signature',
-            'x-amz-security-token',
-        ];
-
-        foreach (array_keys($query) as $key) {
-            if (in_array(strtolower((string) $key), $transientKeys, true)) {
-                unset($query[$key]);
-            }
-        }
-
-        ksort($query);
-
-        $canonical = '';
-        if (isset($parts['scheme'])) {
-            $canonical .= $parts['scheme'].'://';
-        }
-        if (isset($parts['host'])) {
-            $canonical .= $parts['host'];
-        }
-        if (isset($parts['port'])) {
-            $canonical .= ':'.$parts['port'];
-        }
-        $canonical .= $parts['path'] ?? '';
-        if ($query !== []) {
-            $canonical .= '?'.http_build_query($query);
-        }
-
-        return $canonical !== '' ? $canonical : $url;
+        return PlanReconciler::stableMediaUrl($url);
     }
 
     /**
