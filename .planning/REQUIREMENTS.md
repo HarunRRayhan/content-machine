@@ -19,10 +19,10 @@ describe work still to do on the brownfield pipeline, not features to re-impleme
 
 ### Publish Architecture
 
-- [ ] **ARCH-01**: Cohesive responsibilities inside `PublishPostAction` (lease claiming, progress checkpointing, plan reconciliation, media resolution) are extracted into collaborator classes under `app/Support/Postsyncer/` — behavior-preserving, one extraction per PR, suites green after each
-- [ ] **ARCH-02**: Post and video publish paths share one publish-state concern (lease/checkpoint/duplicate-guard machinery) so a fix lands once instead of being hand-mirrored between two implementations
-- [ ] **ARCH-03**: `PostsyncerClient` and SocialReins clients sit behind `app/Contracts` interfaces, bound in a ServiceProvider, constructor-injected into Actions; publish-path tests fake the interface, not the HTTP layer
-- [ ] **ARCH-04**: Publish invariants survive every change: the duplicate-delivery guard (`publish_state === succeeded` + existing public group) and the fail-closed plan-hash check hold, verified by dedicated tests
+- [x] **ARCH-01**: Cohesive responsibilities inside `PublishPostAction` (lease claiming, progress checkpointing, plan reconciliation, media resolution) are extracted into collaborator classes under `app/Support/Postsyncer/` — behavior-preserving, one extraction per PR, suites green after each
+- [x] **ARCH-02**: Post and video publish paths share one publish-state concern (lease/checkpoint/duplicate-guard machinery) so a fix lands once instead of being hand-mirrored between two implementations
+- [x] **ARCH-03**: `PostsyncerClient` and SocialReins clients sit behind `app/Contracts` interfaces, bound in a ServiceProvider, constructor-injected into Actions; publish-path tests fake the interface, not the HTTP layer
+- [x] **ARCH-04**: Publish invariants survive every change: the duplicate-delivery guard (`publish_state === succeeded` + existing public group) and the fail-closed plan-hash check hold, verified by dedicated tests
 
 ### Publish Throughput
 
@@ -128,10 +128,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | OBS-03 | Phase 1 | Complete |
 | OBS-04 | Phase 1 | Complete |
 | OBS-05 | Phase 1 | Complete |
-| ARCH-01 | Phase 2 | Pending |
-| ARCH-02 | Phase 2 | Pending |
-| ARCH-03 | Phase 2 | Pending |
-| ARCH-04 | Phase 2 | Pending |
+| ARCH-01 | Phase 2 | Complete |
+| ARCH-02 | Phase 2 | Complete |
+| ARCH-03 | Phase 2 | Complete |
+| ARCH-04 | Phase 2 | Complete |
 | PUB-01 | Phase 3 | Pending |
 | PUB-02 | Phase 3 | Pending |
 | PUB-03 | Phase 3 | Pending |
