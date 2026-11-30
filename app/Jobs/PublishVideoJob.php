@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Actions\Postsyncer\PublishVideoAction;
 use App\Models\Video;
+use App\Support\Postsyncer\PublishWaitException;
 use App\Support\Socialreins\SocialreinsConfig;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -29,7 +30,10 @@ class PublishVideoJob implements ShouldBeUnique, ShouldQueue
 
     public int $timeout = self::TIMEOUT_SECONDS;
 
-    public int $tries = 3;
+    // D-10: the application's 12-poll cap governs; the framework must not kill
+    // the job first. The backoff array stays byte-unchanged for compatibility
+    // but is never used as the poll schedule — release() carries the delay.
+    public int $tries = 20;
 
     /**
      * @var list<int>
@@ -156,6 +160,8 @@ class PublishVideoJob implements ShouldBeUnique, ShouldQueue
         if ($runToken === null) {
             try {
                 $action->handle($this->video, $this->options, jobId: $jobId, attempt: $attempt);
+            } catch (PublishWaitException $exception) {
+                $this->releaseWait($exception);
             } finally {
                 $progress = $this->video->fresh()?->publish_progress;
                 $this->effectiveRunToken = is_array($progress)
@@ -168,7 +174,23 @@ class PublishVideoJob implements ShouldBeUnique, ShouldQueue
         }
 
         $this->effectiveRunToken = $runToken;
-        $action->handle($this->video, $this->options, $runToken, jobId: $jobId, attempt: $attempt);
+
+        try {
+            $action->handle($this->video, $this->options, $runToken, jobId: $jobId, attempt: $attempt);
+        } catch (PublishWaitException $exception) {
+            $this->releaseWait($exception);
+        }
+    }
+
+    /**
+     * D-08/D-10/D-14: the SAME job returns to the queue with the provider
+     * delay. release() re-pushes the original payload and advances the worker
+     * attempt; the authoritative poll counter is on the publish_groups row.
+     * No dedicated wait job and no failed() path.
+     */
+    private function releaseWait(PublishWaitException $exception): void
+    {
+        $this->release($exception->delaySeconds);
     }
 
     private function isCurrentRun(Video $video, ?string $runToken = null): bool

@@ -3,22 +3,29 @@
 namespace Tests\Unit\Jobs;
 
 use App\Actions\Postsyncer\PublishPostAction;
+use App\Actions\Postsyncer\PublishVideoAction;
+use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Jobs\PublishPostJob;
+use App\Jobs\PublishVideoJob;
 use App\Models\Post;
 use App\Models\PublishEvent;
+use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
+use App\Support\Postsyncer\MediaUrlResolver;
 use App\Support\Postsyncer\PostsyncerClient;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishState;
 use App\Support\Postsyncer\PublishWaitException;
+use App\Support\Postsyncer\VideoPublishPlanner;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Sleep;
 use Mockery;
 use Tests\Concerns\FakesPublishChannel;
@@ -104,6 +111,92 @@ class PublishWaitRereleaseTest extends TestCase
     private function state(Post $post): PublishState
     {
         $workspace = $post->workspace()->firstOrFail();
+
+        return new PublishState(
+            PostsyncerConfig::fromWorkspace($workspace),
+            $workspace,
+            new PublishEventRecorder,
+        );
+    }
+
+    private function configuredVideoWorkspace(): Workspace
+    {
+        $workspace = Workspace::factory()->create();
+        PostsyncerConfig::write($workspace, [
+            'api_key' => 'test-api-key',
+            'publish_enabled' => true,
+            'video_publish_enabled' => true,
+            'api_base' => 'https://postsyncer.com/api/v1',
+            'languages' => [
+                'bangla' => [
+                    'workspace_id' => '15211',
+                    'platforms' => ['facebook' => ['account_id' => 100, 'handle' => '@harun']],
+                ],
+            ],
+            'post_types' => ['platforms' => ['facebook' => ['reel' => 'on']]],
+        ]);
+
+        return $workspace->refresh();
+    }
+
+    private function runningVideo(Workspace $workspace): Video
+    {
+        return Video::factory()->for($workspace)->create([
+            'status' => 'recorded',
+            'language' => 'bn',
+            'captions' => ['main' => ['facebook' => ['caption' => 'wait caption']]],
+            'publish_state' => 'running',
+            'publish_progress' => [
+                'version' => 1,
+                'operation_id' => 'operation-wait',
+                'run_token' => 'run-1',
+                'options' => [],
+                'plan_hash' => 'plan-1',
+                'planned_groups' => [['index' => 0, 'group_key' => 'group-0']],
+                'completed_groups' => [],
+                'current' => [
+                    'index' => 0,
+                    'group_key' => 'group-0',
+                    'phase' => 'creating',
+                    'idempotency_key' => 'op:0:group-0',
+                    'media_ids' => [],
+                ],
+                'state' => 'running',
+            ],
+        ]);
+    }
+
+    private function videoCheckpointRow(Video $video, int $pollAttempt = 0): void
+    {
+        PublishState::saveGroupCheckpoint(
+            $video,
+            0,
+            1,
+            'postsyncer',
+            ['state' => 'running', 'current' => ['phase' => 'creating']],
+            'run-1',
+            null,
+        );
+
+        if ($pollAttempt > 0) {
+            DB::table('publish_groups')
+                ->where('subject_type', 'video')
+                ->where('subject_id', $video->getKey())
+                ->update(['poll_attempt' => $pollAttempt]);
+        }
+    }
+
+    private function videoGroupRow(Video $video): object
+    {
+        return DB::table('publish_groups')
+            ->where('subject_type', 'video')
+            ->where('subject_id', $video->getKey())
+            ->firstOrFail();
+    }
+
+    private function videoState(Video $video): PublishState
+    {
+        $workspace = $video->workspace()->firstOrFail();
 
         return new PublishState(
             PostsyncerConfig::fromWorkspace($workspace),
@@ -309,5 +402,103 @@ class PublishWaitRereleaseTest extends TestCase
         $serialized = json_encode($event->toArray());
         $this->assertStringNotContainsString('test-api-key', (string) $serialized);
         $this->assertStringNotContainsString('Retry-After', (string) $serialized);
+    }
+
+    /**
+     * VIDEO TRACER: the same surfaced wait travels client signal -> video group
+     * counter -> same-job release. The video path writes no lease column and
+     * keeps its public publish_state untouched while the worker is freed.
+     */
+    public function test_video_wait_releases_same_job(): void
+    {
+        $workspace = $this->configuredVideoWorkspace();
+        $video = $this->runningVideo($workspace);
+        $this->videoCheckpointRow($video, 0);
+
+        $client = Mockery::mock(PostsyncerClientContract::class);
+        $client->shouldReceive('forConfig')->once()->andThrow(
+            new PublishWaitException(delaySeconds: 30, slot: 0, reason: 'provider_throttle'),
+        );
+        $action = new PublishVideoAction(
+            new VideoPublishPlanner(new MediaUrlResolver),
+            new PublishEventRecorder,
+            $client,
+        );
+
+        $queueJob = Mockery::mock(Job::class);
+        $queueJob->shouldReceive('release')->once()->with(30);
+        $queueJob->shouldReceive('uuid')->andReturn('job-video-wait-1');
+        $queueJob->shouldReceive('attempts')->andReturn(1);
+
+        $job = new PublishVideoJob($video, [], 'run-1');
+        $job->setJob($queueJob);
+        $job->handle($action);
+
+        $this->assertSame(1, $this->videoGroupRow($video)->poll_attempt);
+        $this->assertSame('running', $video->fresh()->publish_state);
+        $this->assertSame(0, PublishEvent::query()->where('stage', 'finalize')->count());
+        $this->assertSame(0, PublishEvent::query()->where('stage', 'outcome')->count());
+
+        $retry = PublishEvent::query()->where('stage', 'retry')->firstOrFail();
+        $this->assertSame('job-video-wait-1', $retry->job_id);
+        $this->assertSame('operation-wait', $retry->operation_id);
+        $this->assertSame('run-1', $retry->run_token);
+        $this->assertSame(30, $retry->payload['delay_seconds']);
+
+        // Video has no lease columns; the row's run token is the only fence.
+        $this->assertFalse(Schema::hasColumn('videos', 'publish_claimed_at'));
+        $this->assertFalse(Schema::hasColumn('videos', 'publish_lease_id'));
+        $this->assertNull($this->videoGroupRow($video)->lease_token);
+    }
+
+    /**
+     * VIDEO CAP: poll 12 waits, poll 13 settles only the group row as uncertain,
+     * leaves the Video subject's publish_state byte-identical, emits one
+     * correlated outcome event and never re-releases the job.
+     */
+    public function test_video_wait_hits_same_cap(): void
+    {
+        $this->assertSame(12, PublishState::pollAttemptCap());
+
+        $workspace = $this->configuredVideoWorkspace();
+        $video = $this->runningVideo($workspace);
+        $this->videoCheckpointRow($video, PublishState::pollAttemptCap());
+
+        $client = Mockery::mock(PostsyncerClientContract::class);
+        $client->shouldReceive('forConfig')->once()->andThrow(
+            new PublishWaitException(delaySeconds: 30, slot: 0, reason: 'provider_throttle'),
+        );
+        $action = new PublishVideoAction(
+            new VideoPublishPlanner(new MediaUrlResolver),
+            new PublishEventRecorder,
+            $client,
+        );
+
+        // The cap path returns without rethrowing: the job is NOT re-released.
+        $action->handle($video, [], 'run-1', 'job-video-cap-13', 13);
+
+        $row = $this->videoGroupRow($video);
+        $this->assertSame('uncertain', $row->state);
+        $this->assertSame(PublishState::pollAttemptCap() + 1, $row->poll_attempt);
+        $this->assertSame('running', $video->fresh()->publish_state);
+        $this->assertSame(0, PublishEvent::query()->where('stage', 'finalize')->count());
+
+        $outcome = PublishEvent::query()->where('stage', 'outcome')->firstOrFail();
+        $this->assertSame(1, PublishEvent::query()->where('stage', 'outcome')->count());
+        $this->assertSame('job-video-cap-13', $outcome->job_id);
+        $this->assertSame('operation-wait', $outcome->operation_id);
+        $this->assertSame('run-1', $outcome->run_token);
+        $this->assertSame('uncertain', $outcome->payload['outcome']);
+        $this->assertSame('poll_cap_reached', $outcome->payload['reason']);
+        $this->assertSame(PublishState::pollAttemptCap() + 1, $outcome->payload['poll_attempt']);
+        $serialized = json_encode($outcome->toArray());
+        $this->assertStringNotContainsString('test-api-key', (string) $serialized);
+
+        $this->assertSame(20, (new PublishVideoJob($video, [], 'run-1'))->tries);
+        $this->assertSame([10, 60, 300], (new PublishVideoJob($video, [], 'run-1'))->backoff);
+        $this->assertFalse(class_exists('App\\Jobs\\WaitForPublishJob'));
+        $this->assertFalse(Schema::hasColumn('videos', 'publish_claimed_at'));
+        $this->assertFalse(Schema::hasColumn('videos', 'publish_lease_id'));
+        $this->assertNull($row->lease_token);
     }
 }

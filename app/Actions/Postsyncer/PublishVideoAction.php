@@ -16,6 +16,7 @@ use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
 use App\Support\Postsyncer\PublishState;
+use App\Support\Postsyncer\PublishWaitException;
 use App\Support\Postsyncer\VideoPublishPlanner;
 use App\Support\Socialreins\SocialreinsConfig;
 use Carbon\CarbonImmutable;
@@ -375,6 +376,19 @@ class PublishVideoAction
                     runToken: $runToken,
                 ));
             }
+        } catch (PublishWaitException $exception) {
+            // D-08/D-10/D-14: a surfaced wait is not a publish outcome. Advance
+            // the row-backed poll counter and rethrow so the SAME job releases
+            // itself with the provider delay. Video has no lease columns.
+            $this->handlePublishWait(
+                $video,
+                $exception,
+                $runToken,
+                $jobId,
+                $attempt,
+                $eventOperationId,
+                $progress,
+            );
         } catch (Throwable $e) {
             $unknownOutcome = $this->recordFailureForRun(
                 $video,
@@ -426,6 +440,109 @@ class PublishVideoAction
                 runToken: $runToken,
             ));
         }
+    }
+
+    /**
+     * D-08/D-10/D-14: advance the authoritative poll counter for the waiting
+     * video group and rethrow below the cap. The SAME job re-releases with the
+     * provider delay; at the cap only the group row becomes uncertain and the
+     * subject's publish_state is never flipped (D-11).
+     *
+     * @param  array<string, mixed>|null  $progress
+     */
+    private function handlePublishWait(
+        Video $video,
+        PublishWaitException $exception,
+        string $runToken,
+        ?string $jobId,
+        ?int $attempt,
+        ?string $eventOperationId,
+        ?array $progress,
+    ): void {
+        $current = is_array($progress) ? ($progress['current'] ?? null) : null;
+        $slot = is_array($current) && is_int($current['index'] ?? null)
+            ? $current['index']
+            : $exception->slot;
+
+        if ($slot === null) {
+            // No waiting group to count yet: the job still owns the release.
+            $this->recordWaitRetryEvent($video, $exception, $jobId, $eventOperationId, $runToken, $attempt);
+
+            throw $exception;
+        }
+
+        $workspace = $video->workspace ?? new Workspace;
+        $state = new PublishState(
+            PostsyncerConfig::fromWorkspace($workspace),
+            $workspace,
+            $this->recorder,
+        );
+
+        // Video has no lease columns: the row's run token is the only fence.
+        $sequence = PublishState::latestSequence($video, $slot) ?? 1;
+        $pollAttempt = $state->incrementPollAttempt(
+            $video,
+            $slot,
+            $sequence,
+            $runToken,
+            null,
+            $attempt,
+        );
+
+        if ($pollAttempt > PublishState::pollAttemptCap()) {
+            $state->markCheckpointUncertain($video, $slot, $sequence, $runToken);
+            $this->recorder->record(new PublishEventData(
+                workspaceId: $video->workspace_id,
+                publishableType: $video::class,
+                publishableId: (int) $video->getKey(),
+                stage: 'outcome',
+                jobId: $jobId,
+                operationId: $eventOperationId,
+                runToken: $runToken,
+                provider: 'postsyncer',
+                payload: [
+                    'outcome' => 'uncertain',
+                    'reason' => 'poll_cap_reached',
+                    'poll_attempt' => $pollAttempt,
+                ],
+            ));
+
+            return;
+        }
+
+        $this->recordWaitRetryEvent($video, $exception, $jobId, $eventOperationId, $runToken, $attempt);
+
+        throw $exception;
+    }
+
+    /**
+     * One correlated retry event for a surfaced video wait. The payload carries
+     * only the exception class, worker attempt and whole-second delay — no
+     * provider message or response body (T-3-11).
+     */
+    private function recordWaitRetryEvent(
+        Video $video,
+        PublishWaitException $exception,
+        ?string $jobId,
+        ?string $operationId,
+        string $runToken,
+        ?int $attempt,
+    ): void {
+        $this->recorder->record(new PublishEventData(
+            workspaceId: $video->workspace_id,
+            publishableType: $video::class,
+            publishableId: (int) $video->getKey(),
+            stage: 'retry',
+            jobId: $jobId,
+            operationId: $operationId,
+            runToken: $runToken,
+            provider: 'postsyncer',
+            payload: [
+                'reason' => class_basename($exception),
+                'attempt' => $attempt,
+                'delay_seconds' => $exception->delaySeconds,
+            ],
+        ));
     }
 
     /**
@@ -1190,6 +1307,10 @@ class PublishVideoAction
                 $this->assertReconciledPost($remote, $config, $group, $mediaIds, $postId);
 
                 return $remote;
+            } catch (PublishWaitException $exception) {
+                // A throttled lookup is a wait, not an uncertain create outcome:
+                // the post was created, so the SAME job must re-release (D-08).
+                throw $exception;
             } catch (Throwable $exception) {
                 $lastException = $exception;
 
