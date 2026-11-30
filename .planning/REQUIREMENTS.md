@@ -26,7 +26,7 @@ describe work still to do on the brownfield pipeline, not features to re-impleme
 
 ### Publish Throughput
 
-- [ ] **PUB-01**: Per-group publish progress lives in a normalized table (posts and videos) replacing the `publish_progress` JSON column; in-flight publishes are queryable at group granularity and corrupt rows cannot silently change behavior
+- [x] **PUB-01**: Per-group publish progress lives in a normalized table (posts and videos) replacing the `publish_progress` JSON column; in-flight publishes are queryable at group granularity and corrupt rows cannot silently change behavior
 - [ ] **PUB-02**: A publish job no longer holds a queue worker for minutes on a single provider wait: bounded polls with job re-release (provider webhook where supported) replace the 300s blocking GET
 - [ ] **PUB-03**: Scheduled status-sync cannot starve queued publishes of the provider rate-limit budget (separate buckets or publish-priority)
 - [ ] **PUB-04**: Multi-group posts fan out per group without duplicate deliveries, built on the normalized checkpoint model
@@ -132,7 +132,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | ARCH-02 | Phase 2 | Complete |
 | ARCH-03 | Phase 2 | Complete |
 | ARCH-04 | Phase 2 | Complete |
-| PUB-01 | Phase 3 | Pending |
+| PUB-01 | Phase 3 | Complete |
 | PUB-02 | Phase 3 | Pending |
 | PUB-03 | Phase 3 | Pending |
 | PUB-04 | Phase 3 | Pending |

@@ -1,18 +1,18 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 3
+current_phase: 03
 current_phase_name: Publish Progress & Throughput
 status: executing
-stopped_at: Phase 3 context gathered
-last_updated: "2026-11-30T13:28:30.621Z"
+stopped_at: Completed 03-01-PLAN.md
+last_updated: "2026-11-30T14:08:32.802Z"
 last_activity: 2026-11-30
-last_activity_desc: Phase 2 complete, transitioned to Phase 3
-state_head: f0ebe67644cc23225e40fd1d1766f1b103a2cb21
+last_activity_desc: Phase 03 execution started
+state_head: 9a9d9ae9bf6418bd10261f07f7ab3974731a25fe
 progress:
   total_phases: 11
   completed_phases: 2
   total_plans: 20
-  completed_plans: 13
+  completed_plans: 14
   percent: 18
 ---
 
@@ -36,14 +36,14 @@ progress:[██░░░░░░░░] 18%
 See: .planning/PROJECT.md (updated 2026-11-30)
 
 **Core value:** Content items reach their connected platforms reliably — and the system can prove it via a measurable publish success rate (PostSyncer/SocialReins)
-**Current focus:** Phase 2 — Publish Path Decomposition
+**Current focus:** Phase 03 — Publish Progress & Throughput
 
 ## Current Position
 
-Phase: 3 (Publish Progress & Throughput) — READY TO EXECUTE
-Plan: Not started
+Phase: 03 (Publish Progress & Throughput) — EXECUTING
+Plan: 2 of 7
 Status: Ready to execute
-Last activity: 2026-11-30 — Phase 2 complete, transitioned to Phase 3
+Last activity: 2026-11-30 — Phase 03 execution started
 
 Progress: [█░░░░░░░░░] 9%
 
@@ -75,6 +75,7 @@ Progress: [█░░░░░░░░░] 9%
 | Phase 01 P03 | 31 min | 3 tasks | 7 files |
 | Phase 01 P04 | 535 min | 3 tasks | 10 files |
 | Phase 01 P05 | 106 min | 3 tasks | 12 files |
+| Phase 03 P01 | 15 min | 3 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -97,6 +98,11 @@ Recent decisions affecting current work:
 - [Phase 01]: Observability metrics nest under a single 'metrics' prop so the period switch partial-reloads only: ['metrics']; the home card reuses the Action's 7-day numbers as publish_health (snake_case prop convention)
 - [Phase 01]: Unknown ?period= values normalize to the 7-day default in prepareForValidation - GET loads degrade gracefully while the in: rule still guards the aggregate query (T-01-10)
 - [Phase 01]: Outcomes render provider from the event column only (null on finalize rows) - type-only meta line per the UI-SPEC partial edge, no speculative provider derivation
+- [Phase 03]: publish_groups row identity is (workspace_id, subject_type, subject_id, slot, sequence) with payload_hash in a separate column so refreshed signed media URLs cannot change the row key
+- [Phase 03]: PublishState is the sole writer of the group row and the JSON mirror; SocialReins uses a static saveGroupCheckpoint so no Action constructor changes
+- [Phase 03]: Missing, partial or corrupt group rows fail closed before any mirror write with one correlated invalid_progress event recorded after the transaction
+- [Phase 03]: Resume validation checks the latest sequence per slot while identical-key replays remain no-ops even when payload hash drifts
+- [Phase 03]: The publish_progress JSON mirror stays write-only for legacy readers and no in-flight job is backfilled during Phase 3
 
 ### Pending Todos
 
@@ -118,6 +124,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T12:48:47.182Z
-Stopped at: Phase 3 context gathered
-Resume file: D:/Devsroom-Work/content-machine/.planning/phases/03-publish-progress-throughput/03-CONTEXT.md
+Last session: 2026-11-30T14:08:32.510Z
+Stopped at: Completed 03-01-PLAN.md
+Resume file: None
