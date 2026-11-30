@@ -75,7 +75,7 @@ class PublishPostJobTest extends TestCase
         $middleware = $job->middleware()[0];
 
         $this->assertSame(PublishPostJob::TIMEOUT_SECONDS, $job->timeout);
-        $this->assertSame(3, $job->tries);
+        $this->assertSame(20, $job->tries);
         $this->assertSame([10, 60, 300], $job->backoff);
         $this->assertSame('post:'.$post->getKey().':run:run-1', $job->uniqueId());
         $this->assertSame(PublishPostJob::UNIQUE_FOR_SECONDS, $job->uniqueFor());

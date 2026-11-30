@@ -7,6 +7,7 @@ use App\Support\LinkResolution\PublicUrlGuard;
 use App\Support\Postsyncer\PostsyncerClient;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
+use App\Support\Postsyncer\PublishWaitException;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\TransferException;
 use GuzzleHttp\Handler\CurlHandler;
@@ -45,38 +46,39 @@ class PostsyncerClientTest extends TestCase
         );
     }
 
-    public function test_every_call_waits_out_a_rate_limit_inside_the_shared_budget(): void
+    public function test_every_throttled_publish_call_surfaces_a_narrow_wait_without_sleeping(): void
     {
         Sleep::fake();
         $this->travelTo(now()->startOfSecond());
         Http::fake([
-            'postsyncer.com/api/v1/media/upload/url' => Http::sequence()
-                // The documented header: a UNIX time for the end of the window.
-                ->push(['message' => 'Too Many Attempts.'], 429, ['X-RateLimit-Reset' => (string) (time() + 20)])
-                ->push(['media' => [['id' => 915]], 'count_stored' => 1], 200),
-            'postsyncer.com/api/v1/posts' => Http::sequence()
-                ->push(['message' => 'Too Many Attempts.'], 429, ['Retry-After' => '45'])
-                ->push(['id' => 42], 201),
+            'postsyncer.com/api/v1/media/upload/url' => Http::response(
+                ['message' => 'Too Many Attempts.'], 429, ['X-RateLimit-Reset' => (string) (time() + 20)],
+            ),
+            'postsyncer.com/api/v1/posts' => Http::response(['message' => 'Too Many Attempts.'], 429, ['Retry-After' => '45']),
             'postsyncer.com/api/v1/posts/42' => Http::response(['message' => 'Too Many Attempts.'], 429, ['Retry-After' => '56']),
         ]);
 
         $client = $this->clientWithKey();
+        $delays = [];
 
-        $this->assertSame([915], $client->uploadFromUrls(15211, ['https://example.com/a.png']));
-        $this->assertSame(['id' => 42], $client->createPost(['content' => []], 'op:post'));
-
-        // 22 + 47 of the 120 seconds are spent (each wait is padded by 2); 58 no longer fit.
-        try {
-            $client->getPost(42);
-            $this->fail('Expected the exhausted budget to throw.');
-        } catch (PostsyncerException $exception) {
-            $this->assertSame(429, $exception->getCode());
-            $this->assertFalse($exception->outcomeUnknown);
-            $this->assertTrue($exception->safeToRetry);
-            $this->assertStringContainsString('rate limit', $exception->getMessage());
+        foreach ([
+            fn () => $client->uploadFromUrls(15211, ['https://example.com/a.png']),
+            fn () => $client->createPost(['content' => []], 'op:post'),
+            fn () => $client->getPost(42),
+        ] as $call) {
+            try {
+                $call();
+                $this->fail('A throttle 429 must surface a narrow wait.');
+            } catch (PublishWaitException $exception) {
+                $delays[] = $exception->delaySeconds;
+            }
         }
 
-        Sleep::assertSequence([Sleep::for(22)->seconds(), Sleep::for(47)->seconds()]);
+        // Retry-After (or X-RateLimit-Reset) is surfaced verbatim as the
+        // whole-second release delay; no padding, client resend, or sleep.
+        $this->assertSame([20, 45, 56], $delays);
+        Http::assertSentCount(3);
+        Sleep::assertSleptTimes(0);
     }
 
     public function test_a_429_without_the_throttle_signature_is_never_sent_again(): void
@@ -108,11 +110,19 @@ class PostsyncerClientTest extends TestCase
         }
 
         Sleep::assertNeverSlept();
-        $this->assertSame(['id' => 7], $client->getPost(7));
-        Http::assertSentCount(4);
+
+        // A throttle-signature 429 is a narrow wait: no in-client resend.
+        try {
+            $client->getPost(7);
+            $this->fail('A throttle 429 must surface a narrow wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame(1, $exception->delaySeconds);
+            $this->assertSame('provider_throttle', $exception->reason);
+        }
+        Http::assertSentCount(3);
     }
 
-    public function test_a_throttled_create_is_sent_again_once_at_most(): void
+    public function test_a_throttled_create_surfaces_a_wait_without_a_resend(): void
     {
         Sleep::fake();
         Http::fake([
@@ -121,14 +131,14 @@ class PostsyncerClientTest extends TestCase
 
         try {
             $this->clientWithKey()->createPost(['content' => []]);
-            $this->fail('Expected the rate limit to throw.');
-        } catch (PostsyncerException $exception) {
-            $this->assertTrue($exception->safeToRetry);
-            $this->assertFalse($exception->outcomeUnknown);
+            $this->fail('A throttle 429 must surface a narrow wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame(5, $exception->delaySeconds);
+            $this->assertSame('provider_throttle', $exception->reason);
         }
 
-        Sleep::assertSequence([Sleep::for(7)->seconds()]);
-        Http::assertSentCount(2);
+        Sleep::assertNeverSlept();
+        Http::assertSentCount(1);
     }
 
     public function test_a_client_without_a_wait_budget_never_sleeps_and_reports_the_remaining_allowance(): void
@@ -310,48 +320,55 @@ class PostsyncerClientTest extends TestCase
         }
     }
 
-    public function test_upload_files_from_urls_retries_a_rate_limited_file_and_keeps_order(): void
+    public function test_upload_files_from_urls_surfaces_a_wait_without_sleeping_or_resending(): void
     {
         Sleep::fake();
         Http::fake([
             'drive.usercontent.google.com/*' => fn () => Http::response('bytes', 200),
             'upload.postsyncer.com/api/v1/media/upload/file' => Http::sequence()
                 ->push(['media' => ['id' => 915]], 201)
-                ->push(['message' => 'Too Many Attempts.'], 429)
-                ->push(['media' => ['id' => 916]], 201),
+                ->push(['message' => 'Too Many Attempts.'], 429),
         ]);
 
-        $ids = $this->clientWithKey()->uploadFilesFromUrls(15211, [
-            'https://drive.usercontent.google.com/download?id=video',
-            'https://drive.usercontent.google.com/download?id=cover',
-        ], 'op:0:group:media');
+        try {
+            $this->clientWithKey()->uploadFilesFromUrls(15211, [
+                'https://drive.usercontent.google.com/download?id=video',
+                'https://drive.usercontent.google.com/download?id=cover',
+            ], 'op:0:group:media');
+            $this->fail('A throttle 429 must surface a narrow wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame(1, $exception->delaySeconds);
+        }
 
-        $this->assertSame([915, 916], $ids);
         $uploads = Http::recorded(fn ($request): bool => str_contains($request->url(), '/media/upload/file'));
-        $this->assertCount(3, $uploads);
-        $this->assertSame(['op:0:group:media:1'], $uploads->last()[0]->header('Idempotency-Key'));
-        Sleep::assertSequence([Sleep::for(30)->seconds()]);
+        $this->assertCount(2, $uploads);
+        Sleep::assertSleptTimes(0);
     }
 
-    public function test_upload_files_from_urls_honors_a_capped_retry_after(): void
+    public function test_upload_files_from_urls_surfaces_retry_after_as_the_release_delay(): void
     {
         Sleep::fake();
         Http::fake([
             'drive.usercontent.google.com/*' => fn () => Http::response('bytes', 200),
             'upload.postsyncer.com/api/v1/media/upload/file' => Http::sequence()
                 ->push(['message' => 'Too Many Attempts.'], 429, ['Retry-After' => '7'])
-                ->push(['message' => 'Too Many Attempts.'], 429, ['Retry-After' => '3600'])
                 ->push(['media' => ['id' => 915]], 201),
         ]);
 
-        $ids = $this->clientWithKey()->uploadFilesFromUrls(15211, ['https://drive.usercontent.google.com/download?id=video']);
+        try {
+            $this->clientWithKey()->uploadFilesFromUrls(15211, ['https://drive.usercontent.google.com/download?id=video']);
+            $this->fail('A throttle 429 must surface a narrow wait.');
+        } catch (PublishWaitException $exception) {
+            // No padding, no 60-second cap: the provider delay is surfaced
+            // verbatim so the job re-releases with exactly that value.
+            $this->assertSame(7, $exception->delaySeconds);
+        }
 
-        $this->assertSame([915], $ids);
-        // Retry-After is padded by 2 seconds and capped at 60.
-        Sleep::assertSequence([Sleep::for(9)->seconds(), Sleep::for(60)->seconds()]);
+        Http::assertSentCount(2);
+        Sleep::assertSleptTimes(0);
     }
 
-    public function test_upload_files_from_urls_gives_up_on_rate_limit_and_names_stored_ids(): void
+    public function test_upload_files_from_urls_surfaces_a_wait_without_a_terminal_media_failure(): void
     {
         Sleep::fake();
         Http::fake([
@@ -366,27 +383,22 @@ class PostsyncerClientTest extends TestCase
                 'https://drive.usercontent.google.com/download?id=video',
                 'https://drive.usercontent.google.com/download?id=cover',
             ]);
-            $this->fail('Expected the rate limit to throw.');
-        } catch (PostsyncerException $exception) {
-            $this->assertSame(429, $exception->getCode());
-            $this->assertFalse($exception->outcomeUnknown);
-            $this->assertFalse($exception->safeToRetry);
-            $this->assertStringContainsString('PostSyncer API error 429: Too Many Attempts.', $exception->getMessage());
-            $this->assertStringContainsString('Already stored PostSyncer media ids: 915.', $exception->getMessage());
+            $this->fail('A throttle 429 must surface a narrow wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame(1, $exception->delaySeconds);
+            $this->assertStringNotContainsString('Already stored PostSyncer media ids', $exception->getMessage());
         }
 
-        // 30 + 60 s spends the shared budget; the third 60 s wait would exceed it.
-        Sleep::assertSequence([Sleep::for(30)->seconds(), Sleep::for(60)->seconds()]);
-        $this->assertCount(4, Http::recorded(fn ($request): bool => str_contains($request->url(), '/media/upload/file')));
+        Sleep::assertSleptTimes(0);
+        $this->assertCount(2, Http::recorded(fn ($request): bool => str_contains($request->url(), '/media/upload/file')));
     }
 
-    public function test_upload_files_from_urls_shares_one_rate_limit_wait_budget_across_files(): void
+    public function test_upload_files_from_urls_surfaces_the_first_wait_without_a_shared_sleep_budget(): void
     {
         Sleep::fake();
         Http::fake([
             'drive.usercontent.google.com/*' => fn () => Http::response('bytes', 200),
             'upload.postsyncer.com/api/v1/media/upload/file' => Http::sequence()
-                ->push(['message' => 'Too Many Attempts.'], 429, ['Retry-After' => '60'])
                 ->push(['message' => 'Too Many Attempts.'], 429, ['Retry-After' => '60'])
                 ->push(['media' => ['id' => 915]], 201)
                 ->whenEmpty(Http::response(['message' => 'Too Many Attempts.'], 429, ['Retry-After' => '1'])),
@@ -397,17 +409,16 @@ class PostsyncerClientTest extends TestCase
                 'https://drive.usercontent.google.com/download?id=video',
                 'https://drive.usercontent.google.com/download?id=cover',
             ]);
-            $this->fail('Expected the exhausted budget to throw.');
-        } catch (PostsyncerException $exception) {
-            $this->assertSame(429, $exception->getCode());
-            $this->assertStringContainsString('Already stored PostSyncer media ids: 915.', $exception->getMessage());
+            $this->fail('A throttle 429 must surface a narrow wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame(60, $exception->delaySeconds);
         }
 
-        Sleep::assertSequence([Sleep::for(60)->seconds(), Sleep::for(60)->seconds()]);
-        $this->assertCount(4, Http::recorded(fn ($request): bool => str_contains($request->url(), '/media/upload/file')));
+        Sleep::assertSleptTimes(0);
+        $this->assertCount(1, Http::recorded(fn ($request): bool => str_contains($request->url(), '/media/upload/file')));
     }
 
-    public function test_upload_files_from_urls_gives_up_on_a_first_file_rate_limit_safely(): void
+    public function test_upload_files_from_urls_surfaces_a_first_file_wait(): void
     {
         Sleep::fake();
         Http::fake([
@@ -417,10 +428,10 @@ class PostsyncerClientTest extends TestCase
 
         try {
             $this->clientWithKey()->uploadFilesFromUrls(15211, ['https://drive.usercontent.google.com/download?id=video']);
-            $this->fail('Expected the rate limit to throw.');
-        } catch (PostsyncerException $exception) {
-            $this->assertSame(429, $exception->getCode());
-            $this->assertTrue($exception->safeToRetry);
+            $this->fail('A throttle 429 must surface a narrow wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame(1, $exception->delaySeconds);
+            $this->assertSame('provider_throttle', $exception->reason);
         }
     }
 

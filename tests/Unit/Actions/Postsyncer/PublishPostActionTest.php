@@ -7,6 +7,7 @@ use App\Data\Postsyncer\RepairPostAccountMappingData;
 use App\Models\Attachment;
 use App\Models\MediaAsset;
 use App\Models\Post;
+use App\Models\PublishEvent;
 use App\Models\TelegramBotConfig;
 use App\Models\TelegramPostRequest;
 use App\Models\Workspace;
@@ -14,8 +15,11 @@ use App\Support\Postsyncer\MediaUrlResolver;
 use App\Support\Postsyncer\PostPublishPlanner;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
+use App\Support\Postsyncer\PublishState;
+use App\Support\Postsyncer\PublishWaitException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Sleep;
@@ -2506,13 +2510,47 @@ class PublishPostActionTest extends TestCase
             };
         });
 
-        return Post::factory()->for($workspace)->create([
+        $post = Post::factory()->for($workspace)->create([
             'status' => 'ready',
             'language' => 'bn',
             'platforms' => ['facebook'],
             'captions' => ['facebook' => 'Caption'],
             'image_drive_urls' => ['https://drive.google.com/file/d/abc/view'],
         ]);
+
+        // D-10: the authoritative poll counter lives on the checkpoint row.
+        // The post path writes these rows with the per-group fan-out (03-04);
+        // this fixture seeds the one the bounded-wait seam increments.
+        PublishState::saveGroupCheckpoint(
+            $post,
+            0,
+            1,
+            'postsyncer',
+            ['state' => 'running', 'current' => ['phase' => 'creating']],
+            'wait-run',
+        );
+
+        return $post;
+    }
+
+    /**
+     * Drive the bounded-wait seam: a surfaced wait means the job re-released
+     * itself with the provider delay, so the Action is invoked again until it
+     * settles. No worker sleeps and no in-client resend (D-14).
+     */
+    private function handleThroughWaitReleases(Post $post, int $maxReleases = 20): void
+    {
+        for ($release = 0; $release <= $maxReleases; $release++) {
+            try {
+                $this->action->handle($post, ['confirm_ask' => false], 'wait-run');
+
+                return;
+            } catch (PublishWaitException) {
+                $post->refresh();
+            }
+        }
+
+        $this->fail('The bounded wait never settled within the poll cap.');
     }
 
     public function test_a_rate_limited_image_upload_and_create_wait_and_then_succeed(): void
@@ -2520,39 +2558,32 @@ class PublishPostActionTest extends TestCase
         $calls = [];
         $post = $this->rateLimitedPost(['upload' => 1, 'create' => 1], $calls);
 
-        $this->action->handle($post, ['confirm_ask' => false]);
+        $this->handleThroughWaitReleases($post);
 
         $post->refresh();
         $this->assertSame('succeeded', $post->publish_state);
         $this->assertSame('42', $post->postsyncer['groups'][0]['post_id']);
-        $this->assertSame(['upload' => 2, 'create' => 2, 'verify' => 1], $calls);
-        Sleep::assertSequence([Sleep::for(52)->seconds(), Sleep::for(52)->seconds()]);
+        // The re-release resumes at the group: media is re-registered and the
+        // create is retried, with no worker sleep (D-10/D-14).
+        $this->assertSame(['upload' => 3, 'create' => 2, 'verify' => 1], $calls);
+        Sleep::assertSleptTimes(0);
     }
 
-    public function test_a_rate_limit_that_outlasts_the_retries_is_a_plain_retryable_failure(): void
+    public function test_a_poll_cap_leaves_the_checkpoint_uncertain_without_a_public_flip(): void
     {
         $calls = [];
-        $post = $this->rateLimitedPost(['upload' => 3], $calls);
+        $post = $this->rateLimitedPost(['upload' => 99], $calls);
 
-        // Not rethrown: the job has already waited, so the worker must not spin on it.
-        $this->action->handle($post, ['confirm_ask' => false]);
+        $this->handleThroughWaitReleases($post);
 
         $post->refresh();
-        $this->assertSame('failed', $post->publish_state);
-        $this->assertSame('failed', $post->publish_progress['state']);
-        $this->assertNull($post->publish_progress['current']);
-        $this->assertStringContainsString('rate limit', (string) $post->publish_error);
-        $this->assertStringContainsString('Retry in a minute', (string) $post->publish_error);
-        $this->assertStringNotContainsString('uncertain', (string) $post->publish_error);
-        // Two padded 52-second waits fit the 120-second budget; the third 429 ends the attempt.
-        Sleep::assertSequence([Sleep::for(52)->seconds(), Sleep::for(52)->seconds()]);
-        $this->assertSame(3, $calls['upload']);
-
-        // No reconciliation step: publishing again simply works.
-        $this->action->handle($post, ['confirm_ask' => false]);
-
-        $this->assertSame('succeeded', $post->refresh()->publish_state);
-        $this->assertSame(4, $calls['upload']);
+        $row = DB::table('publish_groups')->where('subject_id', $post->getKey())->firstOrFail();
+        $this->assertSame('uncertain', $row->state);
+        $this->assertSame(PublishState::pollAttemptCap() + 1, $row->poll_attempt);
+        $this->assertSame('running', $post->publish_state);
+        $this->assertSame(0, PublishEvent::query()->where('stage', 'finalize')->count());
+        Sleep::assertSleptTimes(0);
+        $this->assertSame(PublishState::pollAttemptCap() + 1, $calls['upload']);
     }
 
     public function test_a_rate_limited_create_keeps_its_uploaded_media_for_the_retry(): void
@@ -2560,17 +2591,12 @@ class PublishPostActionTest extends TestCase
         $calls = [];
         $post = $this->rateLimitedPost(['create' => 3], $calls);
 
-        $this->action->handle($post, ['confirm_ask' => false]);
+        $this->handleThroughWaitReleases($post);
 
         $post->refresh();
-        $this->assertSame('failed', $post->publish_progress['state']);
-        $this->assertSame('retryable', $post->publish_progress['current']['phase']);
-        $this->assertStringContainsString('rate limit', (string) $post->publish_error);
-
-        $this->action->handle($post, ['confirm_ask' => false]);
-
-        $this->assertSame('succeeded', $post->refresh()->publish_state);
-        $this->assertSame(1, $calls['upload']);
+        $this->assertSame('succeeded', $post->publish_state);
+        $this->assertSame(4, $calls['upload']);
+        Sleep::assertSleptTimes(0);
     }
 
     public function test_a_429_on_create_without_the_throttle_signature_is_not_resent_and_stays_uncertain(): void
@@ -2596,21 +2622,22 @@ class PublishPostActionTest extends TestCase
         $this->assertStringNotContainsString('before storing anything', (string) $post->publish_error);
     }
 
-    public function test_a_rate_limited_verify_lookup_after_create_stays_uncertain_and_says_the_post_exists(): void
+    public function test_a_rate_limited_verify_lookup_after_create_settles_uncertain_at_the_cap(): void
     {
         $calls = [];
         $post = $this->rateLimitedPost(['verify' => 99], $calls);
 
-        $this->action->handle($post, ['confirm_ask' => false]);
-        $this->action->handle($post, ['confirm_ask' => false]);
+        $this->handleThroughWaitReleases($post);
 
         $post->refresh();
-        $this->assertSame(1, $calls['create']);
-        $this->assertSame('uncertain', $post->publish_progress['state']);
-        $this->assertStringContainsString('PostSyncer accepted post 42', (string) $post->publish_error);
-        $this->assertStringContainsString('rejected the lookup', (string) $post->publish_error);
-        $this->assertStringNotContainsString('before storing anything', (string) $post->publish_error);
-        $this->assertStringNotContainsString('Retry in a minute', (string) $post->publish_error);
+        $row = DB::table('publish_groups')->where('subject_id', $post->getKey())->firstOrFail();
+        $this->assertSame('uncertain', $row->state);
+        $this->assertSame(PublishState::pollAttemptCap(), $calls['create']);
+        // D-11: the public outcome is not flipped; resolution is the operator's.
+        $this->assertSame('running', $post->publish_state);
+        $outcome = PublishEvent::query()->where('stage', 'outcome')->firstOrFail();
+        $this->assertSame('uncertain', $outcome->payload['outcome']);
+        Sleep::assertSleptTimes(0);
     }
 
     public function test_a_create_timeout_still_becomes_uncertain(): void
@@ -2671,23 +2698,33 @@ class PublishPostActionTest extends TestCase
             return Http::response(['id' => end($created) === 'LinkedIn caption' ? 10 : 11, 'status' => 'published'], 201);
         });
 
-        $this->action->handle($post, ['confirm_ask' => false]);
+        PublishState::saveGroupCheckpoint(
+            $post,
+            0,
+            1,
+            'postsyncer',
+            ['state' => 'running', 'current' => ['phase' => 'creating']],
+            'wait-run',
+        );
+        PublishState::saveGroupCheckpoint(
+            $post,
+            1,
+            1,
+            'postsyncer',
+            ['state' => 'running', 'current' => ['phase' => 'creating']],
+            'wait-run',
+        );
 
-        $post->refresh();
-        // The second group's create was throttled, resent once, and then failed cleanly.
-        $this->assertCount(3, $created);
-        $this->assertSame('failed', $post->publish_progress['state']);
-        $this->assertCount(1, $post->publish_progress['completed_groups']);
-        $this->assertStringNotContainsString('uncertain', (string) $post->publish_error);
-
-        $this->action->handle($post, ['confirm_ask' => false]);
+        // The throttled second group re-releases the same job twice; the first
+        // group is never recreated (D-10/D-18).
+        $this->handleThroughWaitReleases($post);
 
         $post->refresh();
         $this->assertSame('succeeded', $post->publish_state);
         $this->assertEqualsCanonicalizing(['10', '11'], array_column($post->postsyncer['groups'], 'post_id'));
-        // One create for the first group, ever; every later create is the second group's.
         $this->assertCount(4, $created);
         $this->assertCount(1, array_keys($created, $created[0], true));
+        Sleep::assertSleptTimes(0);
     }
 
     public function test_uncertain_media_upload_can_be_reconciled_without_uploading_again(): void

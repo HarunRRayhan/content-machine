@@ -22,6 +22,7 @@ use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
 use App\Support\Postsyncer\PublishState;
+use App\Support\Postsyncer\PublishWaitException;
 use App\Support\Socialreins\SocialreinsConfig;
 use App\Support\Telegram\TelegramPublishRequests;
 use Carbon\CarbonImmutable;
@@ -391,6 +392,21 @@ class PublishPostAction
                     'The publish could not be finalized because its approval or cancellation state changed.'
                 );
             }
+        } catch (PublishWaitException $e) {
+            // D-08/D-10/D-14: a bounded provider wait is not a publish outcome.
+            // Advance the row-backed counter and hand the release back to the
+            // job (or settle uncertain at the cap). Never finalize here.
+            $this->handlePublishWait(
+                $post,
+                $e,
+                $runToken,
+                $operationId,
+                $jobId,
+                $attempt,
+                $eventOperationId,
+                $claimLeaseId,
+                is_array($progress) ? $progress : null,
+            );
         } catch (Throwable $e) {
             $unknownOutcome = $this->recordFailureForRun(
                 $post,
@@ -446,6 +462,105 @@ class PublishPostAction
                 durationMs: $this->runDurationMs($claimedAt),
             ));
         }
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $progress
+     */
+    private function handlePublishWait(
+        Post $post,
+        PublishWaitException $exception,
+        string $runToken,
+        ?string $operationId,
+        ?string $jobId,
+        ?int $attempt,
+        ?string $eventOperationId,
+        ?string $leaseId,
+        ?array $progress,
+    ): void {
+        $current = is_array($progress) ? ($progress['current'] ?? null) : null;
+        $slot = is_array($current) && is_int($current['index'] ?? null)
+            ? $current['index']
+            : $exception->slot;
+
+        if ($slot === null) {
+            // No waiting group to count yet: the job still owns the release.
+            $this->recordWaitRetryEvent($post, $exception, $jobId, $eventOperationId ?? $operationId, $runToken, $attempt);
+
+            throw $exception;
+        }
+
+        $workspace = $post->workspace ?? new Workspace;
+        $state = new PublishState(PostsyncerConfig::fromWorkspace($workspace), $workspace, $this->recorder);
+
+        // The JSON checkpoint deliberately resets current.media_ids before a
+        // create, so its phase stays intact: a re-upload on resume is correct.
+        // Resume is authorized by the row-backed poll counter in claimPost.
+        $sequence = PublishState::latestSequence($post, $slot) ?? 1;
+        $pollAttempt = $state->incrementPollAttempt(
+            $post,
+            $slot,
+            $sequence,
+            $runToken,
+            $leaseId,
+            $attempt,
+        );
+
+        if ($pollAttempt > PublishState::pollAttemptCap()) {
+            // D-11: uncertain CHECKPOINT only. No publish_state flip, no finalize
+            // and no automatic reconcile — the operator command resolves it.
+            $state->markCheckpointUncertain($post, $slot, $sequence, $runToken, $leaseId);
+            $this->recorder->record(new PublishEventData(
+                workspaceId: $post->workspace_id,
+                publishableType: $post::class,
+                publishableId: (int) $post->getKey(),
+                stage: 'outcome',
+                jobId: $jobId,
+                operationId: $eventOperationId ?? $operationId,
+                runToken: $runToken,
+                provider: 'postsyncer',
+                payload: [
+                    'outcome' => 'uncertain',
+                    'reason' => 'poll_cap_reached',
+                    'poll_attempt' => $pollAttempt,
+                ],
+            ));
+
+            return;
+        }
+
+        $this->recordWaitRetryEvent($post, $exception, $jobId, $eventOperationId ?? $operationId, $runToken, $attempt);
+
+        throw $exception;
+    }
+
+    /**
+     * One correlated retry event for a surfaced wait. The payload carries only
+     * the exception class, the worker attempt and the whole-second delay — no
+     * provider message or response body (T-3-08).
+     */
+    private function recordWaitRetryEvent(
+        Post $post,
+        PublishWaitException $exception,
+        ?string $jobId,
+        ?string $operationId,
+        string $runToken,
+        ?int $attempt,
+    ): void {
+        $this->recorder->record(new PublishEventData(
+            workspaceId: $post->workspace_id,
+            publishableType: $post::class,
+            publishableId: (int) $post->getKey(),
+            stage: 'retry',
+            jobId: $jobId,
+            operationId: $operationId,
+            runToken: $runToken,
+            payload: [
+                'reason' => class_basename($exception),
+                'attempt' => $attempt,
+                'delay_seconds' => $exception->delaySeconds,
+            ],
+        ));
     }
 
     /**
@@ -2104,6 +2219,11 @@ class PublishPostAction
                 $this->assertReconciledPost($remote, $config, $group, $mediaIds, $postId);
 
                 return $remote;
+            } catch (PublishWaitException $exception) {
+                // D-14: a throttled canonical lookup is a bounded wait, not an
+                // uncertain create outcome. Let the job re-release the SAME job
+                // with the delay instead of finalizing a create that exists.
+                throw $exception;
             } catch (Throwable $exception) {
                 $lastException = $exception;
 
@@ -2637,11 +2757,20 @@ class PublishPostAction
                 $claimedAt = $locked->publish_claimed_at;
                 $staleAt = now()->subSeconds(PublishPostJob::LEASE_SECONDS);
 
-                if ($claimedAt !== null && $claimedAt->greaterThan($staleAt)) {
+                // D-10: a bounded wait re-releases the SAME job before the lease
+                // expires. A fresh lease and a non-retryable current phase are
+                // legitimate for a mid-poll resume, so the row-backed counter
+                // (not a mutated job payload) authorizes re-entry at the group.
+                $waitingInThisRun = PublishState::hasWaitingPollRow($locked, $runToken);
+
+                if ($claimedAt !== null
+                    && $claimedAt->greaterThan($staleAt)
+                    && ! $waitingInThisRun) {
                     return null;
                 }
 
-                $unknownOutcome = is_array($progress)
+                $unknownOutcome = ! $waitingInThisRun
+                    && is_array($progress)
                     && ($this->hasUnknownCurrent($progress) || ($progress['state'] ?? null) === 'uncertain');
 
                 if ($unknownOutcome) {

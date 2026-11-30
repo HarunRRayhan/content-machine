@@ -11,7 +11,6 @@ use GuzzleHttp\Psr7\UriResolver;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Sleep;
 use Symfony\Component\Mime\MimeTypes;
 use Throwable;
 
@@ -23,14 +22,11 @@ class PostsyncerClient implements PostsyncerClientContract
     private const MAX_DOWNLOAD_REDIRECTS = 5;
 
     /**
-     * What a publish job may spend waiting out 429s, shared by every call the client makes, so
-     * the waits plus re-sent uploads stay well inside the 900-second job timeout.
+     * Publish job-class discriminator for the bucket (D-12/D-15). The bounded
+     * wait itself is no longer slept here: the job re-releases with the
+     * provider delay so the worker is free between polls (D-14).
      */
     public const PUBLISH_RATE_LIMIT_WAIT_SECONDS = 120;
-
-    private const RATE_LIMIT_BACKOFF_SECONDS = [30, 60, 60];
-
-    private const RATE_LIMIT_MAX_WAIT_SECONDS = 60;
 
     /**
      * PUB-03: two global, cache-backed buckets per provider, one for publishes
@@ -52,8 +48,9 @@ class PostsyncerClient implements PostsyncerClientContract
     private ?int $rateLimitRemaining = null;
 
     /**
-     * @param  int  $rateLimitWaitSeconds  Seconds this client may sleep on 429s before giving up.
-     *                                     Zero (web requests, the status sync) never waits.
+     * @param  int  $rateLimitWaitSeconds  Bucket discriminator: zero is the sync job class,
+     *                                     positive is publish. The wait itself is never slept
+     *                                     here; it is surfaced and re-released by the job (D-14).
      */
     public function __construct(
         private readonly PostsyncerConfig $config,
@@ -411,7 +408,7 @@ class PostsyncerClient implements PostsyncerClientContract
             }
 
             try {
-                $response = Http::timeout(300)
+                $response = Http::timeout(60)
                     ->sink($path)
                     ->withOptions([
                         'allow_redirects' => false,
@@ -626,10 +623,11 @@ class PostsyncerClient implements PostsyncerClientContract
     }
 
     /**
-     * PostSyncer's API throttle answers 429 before storing anything, so the same request is sent
-     * again after Retry-After (padded, capped) or a fixed backoff, while the client's wait budget
-     * lasts. A throttle 429 that outlasts the budget is still a definitive rejection. A 429
-     * without the throttle's signature is never sent again (see PostsyncerException).
+     * D-08/D-14: one short bounded call. A throttle 429 is surfaced to the
+     * queue job as a narrow retryable wait instead of sleeping here; the job
+     * re-releases itself with the provider delay and frees the worker between
+     * polls. A 429 without the throttle's signature stays an outcome-unknown
+     * PostsyncerException (see PostsyncerException::fromResponse).
      *
      * @param  array<string, mixed>  $body
      * @param  array<string, string>  $headers
@@ -642,34 +640,28 @@ class PostsyncerClient implements PostsyncerClientContract
         ?string $filePath = null,
         bool $create = false,
     ): Response {
-        $backoff = self::RATE_LIMIT_BACKOFF_SECONDS;
-        // shortcut: PostSyncer ignores idempotency keys on create and there is no id to look up
-        // before a resend, so a create is sent again once at most; lift this when a lookup exists.
-        $resends = $create ? 1 : count($backoff);
-
-        for ($attempt = 0; ; $attempt++) {
-            try {
-                return $this->send($method, $path, $body, $headers, $filePath, $create);
-            } catch (PostsyncerException $exception) {
-                if ($exception->getCode() !== 429 || ! $exception->safeToRetry) {
-                    throw $exception;
-                }
-
-                // Two seconds past Retry-After, so the resend does not land on the window's edge.
-                $wait = $exception->retryAfter === null ? $backoff[$attempt] ?? 0 : $exception->retryAfter + 2;
-                // At least a second, so a client without a budget never sends the request again.
-                $wait = max(1, min($wait, self::RATE_LIMIT_MAX_WAIT_SECONDS));
-
-                if ($attempt >= $resends || $wait > $this->rateLimitWaitSeconds) {
-                    throw $exception;
-                }
-
-                $this->rateLimitWaitSeconds -= $wait;
-                // D-04: the rate-limit wait is a first-class event, recorded
-                // before the sleep so the wait itself is observable.
-                $this->recordProviderHttp($path, 429, $wait);
-                Sleep::for($wait)->seconds();
+        try {
+            return $this->send($method, $path, $body, $headers, $filePath, $create);
+        } catch (PostsyncerException $exception) {
+            // The sync job class (zero wait budget) keeps its zero-wait
+            // contract: SyncScheduledPostsAction catches this exception and
+            // stops the run. Only a publish client re-releases on a wait.
+            if ($exception->getCode() !== 429
+                || ! $exception->safeToRetry
+                || $this->rateLimitWaitSeconds === 0) {
+                throw $exception;
             }
+
+            $delay = $this->retryDelaySecondsFor($exception->retryAfter);
+            // D-04/T-3-08: raw 429 outcome was recorded in send(); the surfaced
+            // wait is a second, first-class event emitted before the throw.
+            $this->recordProviderHttp($path, 429, $delay);
+
+            throw new PublishWaitException(
+                'PostSyncer asked this publish to wait.',
+                delaySeconds: $delay,
+                reason: 'provider_throttle',
+            );
         }
     }
 
@@ -691,20 +683,29 @@ class PostsyncerClient implements PostsyncerClientContract
             throw new PostsyncerException('PostSyncer API key is not configured.');
         }
 
-        // D-12/D-14: a spent bucket is a retryable wait signal, not a sleep.
-        // safeToRetry stays false so request() rethrows instead of entering its
-        // legacy in-worker backoff loop; the queue job re-releases with this
-        // exception's retryAfter. No request reached the provider, so nothing
-        // was stored and the wait is observable through the narrow event seam.
+        // D-12/D-14: a spent bucket is a narrow retryable wait, not a sleep.
+        // No request reached the provider, so nothing was stored; the queue job
+        // re-releases the SAME job with this delay. The wait is observable
+        // through the one provider_http event seam (T-3-08).
         if (! $this->reserveBucketSlot()) {
             $delay = $this->bucketRetryAfterSeconds();
             $this->recordProviderHttp($path, 429, $delay);
 
-            throw new PostsyncerException(
-                'PostSyncer rate limit reached for this job class. Retry after '.$delay.' seconds.',
-                429,
-                retryable: true,
-                retryAfter: $delay,
+            // Sync stays zero-wait with its existing retryable exception; only
+            // publish re-releases the same job with the surfaced delay (D-14).
+            if ($this->rateLimitWaitSeconds === 0) {
+                throw new PostsyncerException(
+                    'PostSyncer rate limit reached for this job class. Retry after '.$delay.' seconds.',
+                    429,
+                    retryable: true,
+                    retryAfter: $delay,
+                );
+            }
+
+            throw new PublishWaitException(
+                'PostSyncer rate limit reached for this job class.',
+                delaySeconds: $delay,
+                reason: 'bucket_exhausted',
             );
         }
 
@@ -713,9 +714,11 @@ class PostsyncerClient implements PostsyncerClientContract
         $url = rtrim($base, '/').$path;
 
         $pending = Http::withToken($apiKey)
-            // Multi-platform PostSyncer creates can take several minutes.
-            // Keep the client below the queue worker's 900-second timeout.
-            ->timeout(300)
+            // D-08/D-14: short bounded call. A long provider wait is surfaced
+            // as a PublishWaitException and the job re-releases with the delay;
+            // the worker is free between polls and the call stays far below
+            // the 900-second job timeout.
+            ->timeout(30)
             ->acceptJson()
             ->withOptions(['allow_redirects' => false])
             ->withHeaders($headers);

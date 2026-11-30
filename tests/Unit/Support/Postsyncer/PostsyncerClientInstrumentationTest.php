@@ -9,6 +9,7 @@ use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\PostsyncerClient;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
+use App\Support\Postsyncer\PublishWaitException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
@@ -69,10 +70,9 @@ class PostsyncerClientInstrumentationTest extends TestCase
     }
 
     /**
-     * A throttled request emits the provider_http wait event with the backoff
-     * waited seconds, plus the raw 429 outcome event, before the request is
-     * resent — behavior unchanged (same exception types, budget math, retry
-     * cadence).
+     * D-14/T-3-08: a throttled request emits the raw 429 outcome event and a
+     * surfaced-wait event before throwing the narrow wait signal. No worker
+     * sleeps and no in-client resend; the same job re-releases with the delay.
      */
     public function test_a_429_wait_emits_a_provider_http_event_with_waited_seconds(): void
     {
@@ -80,27 +80,32 @@ class PostsyncerClientInstrumentationTest extends TestCase
         $workspace = Workspace::factory()->create();
         $client = $this->instrumentedClient($workspace);
         Http::fake([
-            'postsyncer.com/api/v1/media/upload/url' => Http::sequence()
-                ->push(['message' => 'Too Many Attempts.'], 429)
-                ->push(['media' => [['id' => 915]], 'count_stored' => 1], 200),
+            'postsyncer.com/api/v1/media/upload/url' => Http::response(['message' => 'Too Many Attempts.'], 429),
         ]);
 
-        $ids = $client->uploadFromUrls(15211, ['https://example.com/a.png']);
-        $this->assertSame([915], $ids);
+        try {
+            $client->uploadFromUrls(15211, ['https://example.com/a.png']);
+            $this->fail('A throttle 429 must surface a narrow wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame(1, $exception->delaySeconds);
+        }
+
+        Http::assertSentCount(1);
+        Sleep::assertSleptTimes(0);
 
         $events = array_values(array_filter(
             $this->publishEventContexts(),
             fn (array $context): bool => $context['stage'] === 'provider_http',
         ));
 
-        // One raw 429 outcome event (waited null) and one wait event (the
-        // backoff waited seconds), in that order.
+        // One raw 429 outcome event (waited null) and one surfaced-wait event
+        // (the whole-second release delay), in that order.
         $this->assertCount(2, $events);
         $this->assertSame(429, $events[0]['payload']['status']);
         $this->assertNull($events[0]['payload']['waited_seconds']);
         $this->assertSame('/media/upload/url', $events[0]['payload']['path']);
         $this->assertSame(429, $events[1]['payload']['status']);
-        $this->assertSame(30, $events[1]['payload']['waited_seconds']);
+        $this->assertSame(1, $events[1]['payload']['waited_seconds']);
         $this->assertSame('postsyncer', $events[1]['provider']);
         $this->assertSame($workspace->id, $events[1]['workspace_id']);
         $this->assertNull($events[1]['publishable_type']);

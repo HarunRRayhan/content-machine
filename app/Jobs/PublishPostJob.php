@@ -8,6 +8,7 @@ use App\Models\Post;
 use App\Models\PublishEvent;
 use App\Models\TelegramPostRequest;
 use App\Support\Observability\PublishEventRecorder;
+use App\Support\Postsyncer\PublishWaitException;
 use App\Support\Socialreins\SocialreinsConfig;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -37,11 +38,15 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
 
     public int $timeout = self::TIMEOUT_SECONDS;
 
-    public int $tries = 3;
+    // The application poll cap (12 × 30s) governs the bounded wait, so the
+    // framework must not kill the job with its old 3-attempt ceiling (D-10).
+    public int $tries = 20;
 
     /**
      * @var list<int>
      */
+    // Retained byte-for-byte for serialized-job compatibility. Never used as a
+    // poll schedule: waits are same-job releases with a provider delay (D-10).
     public array $backoff = [10, 60, 300];
 
     /**
@@ -249,21 +254,29 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
         $jobId = $this->job?->uuid();
         $attempt = $this->job?->attempts();
 
-        if ($this->operationId === null && $this->leaseId === null) {
-            $action->handle($this->post, $this->options, $runToken, jobId: $jobId, attempt: $attempt);
+        try {
+            if ($this->operationId === null && $this->leaseId === null) {
+                $action->handle($this->post, $this->options, $runToken, jobId: $jobId, attempt: $attempt);
 
-            return;
+                return;
+            }
+
+            $action->handle(
+                $this->post,
+                $this->options,
+                $runToken,
+                $this->operationId,
+                $this->leaseId,
+                $jobId,
+                $attempt,
+            );
+        } catch (PublishWaitException $exception) {
+            // D-08/D-10/D-14: the SAME job returns to the queue with the
+            // provider delay. release() re-pushes the original payload and
+            // increments the worker attempt; the authoritative poll counter is
+            // on the publish_groups row. No new wait job and no failed() path.
+            $this->release($exception->delaySeconds);
         }
-
-        $action->handle(
-            $this->post,
-            $this->options,
-            $runToken,
-            $this->operationId,
-            $this->leaseId,
-            $jobId,
-            $attempt,
-        );
     }
 
     /**

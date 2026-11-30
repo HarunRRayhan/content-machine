@@ -7,7 +7,7 @@ use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\PostsyncerClient;
 use App\Support\Postsyncer\PostsyncerConfig;
-use App\Support\Postsyncer\PostsyncerException;
+use App\Support\Postsyncer\PublishWaitException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
@@ -119,12 +119,9 @@ class PostsyncerClientBucketTest extends TestCase
         try {
             $client->listWorkspaces();
             $this->fail('Expected the exhausted bucket to surface a retryable wait.');
-        } catch (PostsyncerException $exception) {
-            $this->assertSame(429, $exception->getCode());
-            $this->assertTrue($exception->retryable);
-            $this->assertSame(60, $exception->retryAfter);
-            $this->assertFalse($exception->responseReceived);
-            $this->assertFalse($exception->safeToRetry);
+        } catch (PublishWaitException $exception) {
+            $this->assertSame(60, $exception->delaySeconds);
+            $this->assertSame('bucket_exhausted', $exception->reason);
         }
 
         Http::assertNothingSent();

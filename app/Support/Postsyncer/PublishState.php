@@ -13,6 +13,7 @@ use App\Support\Telegram\TelegramPublishRequests;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use stdClass;
 use Throwable;
 
 /**
@@ -37,6 +38,16 @@ use Throwable;
  */
 final class PublishState
 {
+    /**
+     * Flagged planner assumption (PUB-02, D-08/D-11): the bounded-wait cap is
+     * 12 polls at a 30-second interval (360 seconds cumulative), inside the
+     * 900-second job timeout / 960-second visibility envelope. This is
+     * discretion, not a research fact; both sides of the boundary are tested.
+     */
+    private const POLL_ATTEMPT_CAP = 12;
+
+    public const POLL_INTERVAL_SECONDS = 30;
+
     public function __construct(
         private readonly PostsyncerConfig $config,
         private readonly Workspace $workspace,
@@ -274,6 +285,150 @@ final class PublishState
     }
 
     /**
+     * D-10/D-14: the authoritative wait counter. release() re-pushes the ORIGINAL
+     * serialized job payload, so a mutated job property would be lost; the
+     * count must live on the publish_groups row. One locked transaction
+     * validates the row first with the D-05 fail-closed rule (a missing or
+     * corrupt counter is never reset to zero), then increments only that row's
+     * poll_attempt. The subject's publish_state is never touched.
+     */
+    public function incrementPollAttempt(
+        Post|Video $subject,
+        int $slot,
+        int $sequence,
+        string $runToken,
+        ?string $leaseToken = null,
+        ?int $attempt = null,
+    ): int {
+        $invalid = null;
+        $pollAttempt = 0;
+
+        DB::transaction(function () use (
+            $subject, $slot, $sequence, $runToken, $leaseToken, &$invalid, &$pollAttempt,
+        ): void {
+            $row = self::lockedWaitGroupRow($subject, $slot, $sequence);
+            $invalid = self::waitRowInvalid($subject, $row, $runToken, $leaseToken);
+
+            if ($invalid !== null) {
+                return;
+            }
+
+            $pollAttempt = (int) $row->poll_attempt + 1;
+            DB::table('publish_groups')
+                ->where('id', $row->id)
+                ->update([
+                    'poll_attempt' => $pollAttempt,
+                    'updated_at' => now(),
+                ]);
+        });
+
+        if ($invalid !== null) {
+            throw new PostsyncerException($invalid);
+        }
+
+        return $pollAttempt;
+    }
+
+    /**
+     * D-11: at the poll cap the group checkpoint becomes uncertain while the
+     * subject's public publish_state stays untouched. Only the row is written;
+     * an outcome event is recorded by the caller AFTER this transaction returns
+     * (D-07), and resolution is left to the operator reconcile command.
+     */
+    public function markCheckpointUncertain(
+        Post|Video $subject,
+        int $slot,
+        int $sequence,
+        string $runToken,
+        ?string $leaseToken = null,
+    ): bool {
+        $invalid = null;
+        $updated = false;
+
+        DB::transaction(function () use (
+            $subject, $slot, $sequence, $runToken, $leaseToken, &$invalid, &$updated,
+        ): void {
+            $row = self::lockedWaitGroupRow($subject, $slot, $sequence);
+            $invalid = self::waitRowInvalid($subject, $row, $runToken, $leaseToken);
+
+            if ($invalid !== null) {
+                return;
+            }
+
+            $updated = (bool) DB::table('publish_groups')
+                ->where('id', $row->id)
+                ->update([
+                    'state' => 'uncertain',
+                    'error' => 'Poll cap reached before a provider answer. Reconcile before retrying.',
+                    'updated_at' => now(),
+                ]);
+        });
+
+        if ($invalid !== null) {
+            throw new PostsyncerException($invalid);
+        }
+
+        return $updated;
+    }
+
+    public static function pollAttemptCap(): int
+    {
+        return self::POLL_ATTEMPT_CAP;
+    }
+
+    /**
+     * D-10: a re-released job carries the original payload, so the row-backed
+     * counter is the only durable proof that this run is mid-poll. Used to let
+     * a legitimate resume through the fresh-lease and unknown-outcome fences
+     * without weakening them for ordinary duplicate deliveries.
+     */
+    public static function hasWaitingPollRow(Post|Video $subject, string $runToken): bool
+    {
+        return DB::table('publish_groups')
+            ->where('workspace_id', (int) $subject->workspace_id)
+            ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
+            ->where('subject_id', (int) $subject->getKey())
+            ->where('run_token', $runToken)
+            ->where('poll_attempt', '>', 0)
+            ->where('state', '!=', 'uncertain')
+            ->exists();
+    }
+
+    private static function lockedWaitGroupRow(Post|Video $subject, int $slot, int $sequence): ?stdClass
+    {
+        return DB::table('publish_groups')
+            ->where('workspace_id', (int) $subject->workspace_id)
+            ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
+            ->where('subject_id', (int) $subject->getKey())
+            ->where('slot', $slot)
+            ->where('sequence', $sequence)
+            ->lockForUpdate()
+            ->first();
+    }
+
+    private static function waitRowInvalid(
+        Post|Video $subject,
+        ?stdClass $row,
+        string $runToken,
+        ?string $leaseToken,
+    ): ?string {
+        $invalid = self::invalidProgressMessage($subject);
+
+        if ($row === null
+            || ($row->provider ?? null) !== 'postsyncer'
+            || ! in_array($row->state, ['queued', 'running', 'failed', 'succeeded', 'uncertain'], true)
+            || ! is_numeric($row->poll_attempt)
+            || (int) $row->poll_attempt < 0
+            // Row identity is slot + sequence + run token; a fresh claim may
+            // mint a new subject lease, so the lease is not a row-validity gate.
+            || (($row->run_token ?? null) !== null && ! hash_equals((string) $row->run_token, $runToken))) {
+            return $invalid;
+        }
+
+        return null;
+    }
+
+    /**
      * @param  array<string, mixed>  $progress
      */
     private static function insertGroupRow(
@@ -364,7 +519,7 @@ final class PublishState
         return null;
     }
 
-    private static function latestSequence(Post|Video $subject, int $slot): ?int
+    public static function latestSequence(Post|Video $subject, int $slot): ?int
     {
         $value = DB::table('publish_groups')
             ->where('workspace_id', (int) $subject->workspace_id)
@@ -638,6 +793,7 @@ final class PublishState
         }
 
         if (! $legacyAccountFailure
+            && ! self::hasWaitingPollRow($subject, $runToken)
             && (self::hasUnknownCurrent($existing)
                 || ($existing['state'] ?? null) === 'uncertain')) {
             throw new PostsyncerException(
