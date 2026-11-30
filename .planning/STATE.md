@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Publish Progress & Throughput
 status: executing
-stopped_at: Completed 03-03-PLAN.md
-last_updated: "2026-11-30T15:03:50.543Z"
+stopped_at: Completed 03-04-PLAN.md
+last_updated: "2026-11-30T15:19:44.286Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 03 execution started
-state_head: cb281794798b3861c6a16153de70c408e85a4c2e
+state_head: 3593332523765d73310403f9abe13930d8326a26
 progress:
   total_phases: 11
   completed_phases: 2
   total_plans: 20
-  completed_plans: 16
+  completed_plans: 17
   percent: 18
 ---
 
@@ -41,7 +41,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 03 (Publish Progress & Throughput) — EXECUTING
-Plan: 4 of 7
+Plan: 5 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 03 execution started
 
@@ -78,6 +78,7 @@ Progress: [█░░░░░░░░░] 9%
 | Phase 03 P01 | 15 min | 3 tasks | 5 files |
 | Phase 03 P02 | 13min | 3 tasks | 7 files |
 | Phase 03-publish-progress-throughput P03 | 24min | 2 tasks | 11 files |
+| Phase 03 P04 | 9min | 2 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -112,6 +113,10 @@ Recent decisions affecting current work:
 - [Phase 03-publish-progress-throughput]: Bounded waits surface a narrow PublishWaitException; the same job re-releases with the provider delay and no client sleep (D-08/D-14).
 - [Phase 03-publish-progress-throughput]: The authoritative poll counter and 12-poll cap live on the publish_groups row; poll 13 marks the checkpoint uncertain with no public publish_state flip (D-10/D-11).
 - [Phase 03-publish-progress-throughput]: The zero-wait sync job class keeps its retryable PostsyncerException contract; the new wait signal applies only to publish clients.
+- [Phase 03]: Parent-only final transition: fanOut/handleGroup/aggregate are additive; handle() signature and constructor stay source-compatible for direct new PublishPostAction(...) sites (D-17/D-20).
+- [Phase 03]: Per-group child identity is subject + slot + sequence + run token; PublishState::completeGroupCheckpoint hash_equals-checks run and lease tokens before mutating only that slot row (D-20, T-3-09).
+- [Phase 03]: Aggregation derives all-children-settled from workspace-scoped publish_groups rows via allPlannedGroupsCompleted; no last-child counter, trigger or observer, and no partial state (D-17/D-18).
+- [Phase 03]: Fan-out is opt-in: PublishPostJob::fanOut defaults to false so in-flight serialized jobs keep the legacy synchronous path; only new enqueues pass fanOut true (D-04).
 
 ### Pending Todos
 
@@ -133,6 +138,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T15:03:50.071Z
-Stopped at: Completed 03-03-PLAN.md
+Last session: 2026-11-30T15:19:33.520Z
+Stopped at: Completed 03-04-PLAN.md
 Resume file: None
