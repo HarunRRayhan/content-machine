@@ -13,6 +13,12 @@ final readonly class AccountHealthData
     /** How far ahead of a sign-in that cannot renew itself the account is flagged. */
     public const WARN_DAYS = 7;
 
+    /** The alert columns are VARCHAR(255): a provider value never decides whether a row saves. */
+    private const COLUMN_LIMIT = 255;
+
+    /** Room for the "source:" prefix inside the 255-character account_key. */
+    private const ID_LIMIT = 200;
+
     public const POSTSYNCER_URL = 'https://app.postsyncer.com/accounts';
 
     public const SOCIALREINS_URL = 'https://socialreins.com (open the team, then Connections)';
@@ -49,10 +55,10 @@ final readonly class AccountHealthData
 
         return new self(
             source: AccountAlert::SOURCE_POSTSYNCER,
-            accountId: (string) ($row['id'] ?? ''),
-            platform: strtolower((string) ($row['platform'] ?? 'unknown')),
+            accountId: self::clip((string) ($row['id'] ?? ''), self::ID_LIMIT),
+            platform: self::clip(strtolower((string) ($row['platform'] ?? 'unknown'))),
             handle: self::handle($row),
-            providerWorkspace: $providerWorkspace,
+            providerWorkspace: self::clip($providerWorkspace),
             severity: $dead ? AccountAlert::RECONNECT : AccountAlert::EXPIRING,
             reason: $reason,
             reconnectUrl: self::POSTSYNCER_URL,
@@ -75,10 +81,10 @@ final readonly class AccountHealthData
 
         return new self(
             source: AccountAlert::SOURCE_SOCIALREINS,
-            accountId: (string) ($row['id'] ?? ''),
-            platform: strtolower((string) ($row['provider'] ?? 'unknown')),
+            accountId: self::clip((string) ($row['id'] ?? ''), self::ID_LIMIT),
+            platform: self::clip(strtolower((string) ($row['provider'] ?? 'unknown'))),
             handle: self::handle($row),
-            providerWorkspace: ucfirst($language),
+            providerWorkspace: self::clip(ucfirst($language)),
             severity: $status,
             reason: $status === AccountAlert::EXPIRING && is_string($row['token_expires_at'] ?? null)
                 ? 'token ends '.CarbonImmutable::parse($row['token_expires_at'])->toDateString()
@@ -92,10 +98,15 @@ final readonly class AccountHealthData
     {
         foreach (['username', 'handle', 'name', 'display_name'] as $key) {
             if (is_string($row[$key] ?? null) && trim($row[$key]) !== '') {
-                return '@'.ltrim(trim($row[$key]), '@');
+                return self::clip('@'.ltrim(trim($row[$key]), '@'));
             }
         }
 
-        return 'account '.($row['id'] ?? '?');
+        return self::clip('account '.(is_scalar($row['id'] ?? null) ? $row['id'] : '?'));
+    }
+
+    private static function clip(string $value, int $limit = self::COLUMN_LIMIT): string
+    {
+        return mb_substr($value, 0, $limit);
     }
 }

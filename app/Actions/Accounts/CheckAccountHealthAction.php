@@ -31,8 +31,10 @@ class CheckAccountHealthAction
 
         foreach (Workspace::query()->get() as $workspace) {
             foreach ($this->checks($workspace) as $source => $read) {
+                // One workspace or provider that fails (an unreadable provider, a row that will not
+                // save) must never stop the others from being checked.
                 try {
-                    $unhealthy = $read();
+                    $sent += $this->reconcile($workspace, $source, $read(), $now);
                 } catch (Throwable $exception) {
                     // Only the class: a provider message can echo request details.
                     Log::warning('Account health check skipped.', [
@@ -40,11 +42,7 @@ class CheckAccountHealthAction
                         'source' => $source,
                         'error' => $exception::class,
                     ]);
-
-                    continue;
                 }
-
-                $sent += $this->reconcile($workspace, $source, $unhealthy, $now);
             }
         }
 

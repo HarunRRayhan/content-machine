@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Console;
 
+use App\Actions\Accounts\NotifyAccountAlertAction;
 use App\Models\AccountAlert;
 use App\Models\TelegramBotConfig;
 use App\Models\TelegramBotLink;
@@ -16,6 +17,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use RuntimeException;
 use Tests\Support\FakesPublicDns;
 use Tests\TestCase;
 
@@ -161,6 +163,43 @@ class CheckAccountHealthCommandTest extends TestCase
         $this->artisan('accounts:check-health')->assertSuccessful();
 
         $this->assertNull(AccountAlert::query()->sole()->resolved_at);
+    }
+
+    public function test_an_over_long_provider_value_is_clipped_and_does_not_stop_the_run(): void
+    {
+        $this->fakeProviders(['needs_reconnect' => true, 'id' => str_repeat('9', 400), 'username' => str_repeat('h', 400), 'platform' => str_repeat('p', 400)]);
+
+        $this->artisan('accounts:check-health')->assertSuccessful();
+
+        $alert = AccountAlert::query()->sole();
+        $this->assertSame(255, mb_strlen($alert->handle));
+        $this->assertSame(255, mb_strlen($alert->platform));
+        $this->assertLessThanOrEqual(255, mb_strlen($alert->account_key));
+    }
+
+    public function test_a_workspace_that_fails_does_not_block_the_next_one(): void
+    {
+        $second = Workspace::factory()->create(['settings' => []]);
+        PostsyncerConfig::write($second, [
+            'api_key' => 'k2',
+            'languages' => ['bangla' => ['workspace_id' => '15211', 'platforms' => []]],
+        ]);
+        $this->fakeProviders(['needs_reconnect' => true]);
+        $calls = 0;
+        $this->mock(NotifyAccountAlertAction::class, function ($mock) use (&$calls): void {
+            $mock->shouldReceive('handle')->andReturnUsing(function () use (&$calls): int {
+                if (++$calls === 1) {
+                    throw new RuntimeException('boom');
+                }
+
+                return 1;
+            });
+        });
+
+        $this->artisan('accounts:check-health')->assertSuccessful();
+
+        $this->assertSame(2, $calls);
+        $this->assertSame(1, AccountAlert::query()->where('workspace_id', $second->id)->whereNotNull('notified_at')->count());
     }
 
     public function test_it_never_writes_to_a_provider(): void
