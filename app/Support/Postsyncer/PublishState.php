@@ -115,8 +115,12 @@ final class PublishState
      * D-02: one read-modify-write, under a row lock, for both paths. The post
      * branch keeps its lease + approval conditions and refreshes the claim
      * timestamp; the video branch writes only `publish_progress` and never
-     * touches a lease column (D-06/Pitfall 1). No recorder call happens here —
-     * emission is the caller's responsibility after this returns (D-07).
+     * touches a lease column (D-06/Pitfall 1). With group arguments supplied,
+     * the same locked transaction also validates and upserts the targeted
+     * `publish_groups` row BEFORE the JSON mirror write (D-05/D-06). No
+     * recorder call happens inside the transaction — emission follows after
+     * it returns (D-07). Omitting the group arguments keeps in-flight legacy
+     * publishes on the JSON-only path (D-04).
      *
      * @param  array<string, mixed>  $progress
      */
@@ -125,8 +129,18 @@ final class PublishState
         array $progress,
         string $runToken,
         ?string $leaseId = null,
+        ?int $slot = null,
+        ?int $sequence = null,
+        ?string $provider = null,
+        ?string $leaseToken = null,
+        bool $requireExistingRow = false,
     ): bool {
-        return DB::transaction(function () use ($subject, $progress, $runToken, $leaseId): bool {
+        $invalid = null;
+
+        $result = DB::transaction(function () use (
+            $subject, $progress, $runToken, $leaseId, $slot, $sequence,
+            $provider, $leaseToken, $requireExistingRow, &$invalid,
+        ): bool {
             if ($subject instanceof Post) {
                 $locked = Post::query()
                     ->whereKey($subject->getKey())
@@ -149,31 +163,275 @@ final class PublishState
                 if ($request !== null && $request->state !== TelegramPostRequest::APPROVED) {
                     return false;
                 }
+            } else {
+                $locked = Video::query()
+                    ->whereKey($subject->getKey())
+                    ->lockForUpdate()
+                    ->first();
 
+                if ($locked === null
+                    || (! self::runTokenMatches($locked->publish_progress, $runToken)
+                        && ! ($locked->publish_progress === null
+                            && $locked->publish_state === 'running'))) {
+                    return false;
+                }
+            }
+
+            if ($slot !== null && $sequence !== null && $provider !== null) {
+                // Row-before-mirror: a missing/corrupt row never reaches the
+                // JSON write. A replay of an identical key is an insertOrIgnore
+                // no-op, so earlier rows are never overwritten.
+                $invalid = self::invalidGroupRowMessage(
+                    $subject, $slot, $sequence, $provider, $progress, $requireExistingRow,
+                );
+                if ($invalid !== null) {
+                    return false;
+                }
+
+                self::insertGroupRow(
+                    $subject, $slot, $sequence, $provider, $progress,
+                    $runToken, $leaseToken ?? $leaseId,
+                );
+            }
+
+            if ($locked instanceof Post) {
                 $locked->forceFill([
                     'publish_progress' => $progress,
                     'publish_claimed_at' => $leaseId === null ? $locked->publish_claimed_at : now(),
                 ])->save();
-
-                return true;
+            } else {
+                $locked->update(['publish_progress' => $progress]);
             }
-
-            $locked = Video::query()
-                ->whereKey($subject->getKey())
-                ->lockForUpdate()
-                ->first();
-
-            if ($locked === null
-                || (! self::runTokenMatches($locked->publish_progress, $runToken)
-                    && ! ($locked->publish_progress === null
-                        && $locked->publish_state === 'running'))) {
-                return false;
-            }
-
-            $locked->update(['publish_progress' => $progress]);
 
             return true;
         });
+
+        if ($invalid !== null) {
+            // D-05/D-07: record AFTER the transaction returned, then fail closed.
+            $this->recordInvalidProgressEvent($subject, $invalid, $progress, null, null, $runToken);
+            throw new PostsyncerException($invalid);
+        }
+
+        return $result;
+    }
+
+    /**
+     * D-07: hash the in-flight payload with the SAME canonicalizer the plan
+     * uses, normalizing media URLs through PlanReconciler (never a second
+     * URL normalizer). Stored in its own column so a refreshed signed URL
+     * cannot change the row identity.
+     *
+     * @param  array<string, mixed>  $progress
+     */
+    public static function groupPayloadHash(array $progress): string
+    {
+        $current = $progress['current'] ?? null;
+        $mediaUrls = [];
+
+        if (is_array($current)) {
+            foreach ((array) ($current['media_urls'] ?? []) as $url) {
+                $mediaUrls[] = is_string($url) ? PlanReconciler::stableMediaUrl($url) : (string) $url;
+            }
+        }
+
+        return hash('sha256', PlanReconciler::canonicalJson([
+            'operation_id' => $progress['operation_id'] ?? null,
+            'plan_hash' => $progress['plan_hash'] ?? null,
+            'state' => $progress['state'] ?? null,
+            'group_key' => is_array($current) ? ($current['group_key'] ?? null) : null,
+            'phase' => is_array($current) ? ($current['phase'] ?? null) : null,
+            'media_urls' => $mediaUrls,
+        ]));
+    }
+
+    /**
+     * Write one checkpoint row (row only — the JSON mirror stays owned by the
+     * publish progress writer). Static so SocialReins can checkpoint without
+     * changing any Action constructor (Pitfall 5). A duplicate composite key
+     * is an idempotent no-op (D-07); a retry uses a fresh sequence and leaves
+     * earlier rows untouched.
+     *
+     * @param  array<string, mixed>  $progress
+     */
+    public static function saveGroupCheckpoint(
+        Post|Video $subject,
+        int $slot,
+        int $sequence,
+        string $provider,
+        array $progress,
+        string $runToken,
+        ?string $leaseToken = null,
+    ): bool {
+        return DB::transaction(function () use (
+            $subject, $slot, $sequence, $provider, $progress, $runToken, $leaseToken,
+        ): bool {
+            self::insertGroupRow(
+                $subject, $slot, $sequence, $provider, $progress, $runToken, $leaseToken,
+            );
+
+            return true;
+        });
+    }
+
+    /**
+     * @param  array<string, mixed>  $progress
+     */
+    private static function insertGroupRow(
+        Post|Video $subject,
+        int $slot,
+        int $sequence,
+        string $provider,
+        array $progress,
+        string $runToken,
+        ?string $leaseToken,
+    ): void {
+        $current = $progress['current'] ?? null;
+        $now = now();
+
+        DB::table('publish_groups')->insertOrIgnore([
+            'workspace_id' => (int) $subject->workspace_id,
+            'subject_type' => $subject instanceof Post ? 'post' : 'video',
+            'subject_id' => (int) $subject->getKey(),
+            'provider' => $provider,
+            'slot' => $slot,
+            'sequence' => $sequence,
+            'state' => is_string($progress['state'] ?? null) ? $progress['state'] : 'queued',
+            'phase' => is_array($current) && is_string($current['phase'] ?? null)
+                ? $current['phase']
+                : null,
+            'payload_hash' => self::groupPayloadHash($progress),
+            'lease_token' => $leaseToken,
+            'run_token' => $runToken,
+            'poll_attempt' => 0,
+            'error' => null,
+            'request' => null,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+    }
+
+    /**
+     * Validate all planned in-flight group rows before any write. A missing,
+     * partial or corrupt row fails closed: one correlated event is recorded
+     * after the read-only transaction, then the verbatim exception is thrown.
+     * No JSON mirror is ever read to repair a table row (D-05).
+     *
+     * @param  array<string, mixed>  $progress
+     */
+    public function assertGroupRowsForRun(
+        Post|Video $subject,
+        array $progress,
+        ?string $jobId = null,
+        ?string $operationId = null,
+        ?string $runToken = null,
+    ): void {
+        $invalid = null;
+
+        DB::transaction(function () use ($subject, $progress, &$invalid): void {
+            $invalid = self::invalidGroupRowsMessage($subject, $progress);
+        });
+
+        if ($invalid !== null) {
+            $this->recordInvalidProgressEvent($subject, $invalid, $progress, $jobId, $operationId, $runToken);
+            throw new PostsyncerException($invalid);
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $progress
+     */
+    private static function invalidGroupRowsMessage(Post|Video $subject, array $progress): ?string
+    {
+        $invalid = self::invalidProgressMessage($subject);
+        $planned = $progress['planned_groups'] ?? null;
+
+        if (! is_array($planned)) {
+            return $invalid;
+        }
+
+        foreach ($planned as $group) {
+            $slot = is_array($group) && is_int($group['index'] ?? null) ? $group['index'] : null;
+
+            if ($slot === null
+                || self::invalidGroupRowMessage($subject, $slot, 1, 'postsyncer', $progress, true) !== null) {
+                return $invalid;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $progress
+     */
+    private static function invalidGroupRowMessage(
+        Post|Video $subject,
+        int $slot,
+        int $sequence,
+        string $provider,
+        array $progress,
+        bool $requireExisting,
+    ): ?string {
+        $invalid = self::invalidProgressMessage($subject);
+
+        $row = DB::table('publish_groups')
+            ->where('workspace_id', (int) $subject->workspace_id)
+            ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
+            ->where('subject_id', (int) $subject->getKey())
+            ->where('slot', $slot)
+            ->where('sequence', $sequence)
+            ->first();
+
+        if ($row === null) {
+            // A fresh run legitimately has no row yet; a resumed run must.
+            return $requireExisting ? $invalid : null;
+        }
+
+        if (($row->provider ?? null) !== $provider
+            || ! in_array($row->state, ['queued', 'running', 'failed', 'succeeded', 'uncertain'], true)
+            || ($row->phase !== null
+                && ! in_array($row->phase, ['uploading', 'creating', 'retryable'], true))
+            || ! is_string($row->payload_hash)
+            || $row->payload_hash === ''
+            || ! hash_equals(self::groupPayloadHash($progress), $row->payload_hash)) {
+            return $invalid;
+        }
+
+        return null;
+    }
+
+    public static function invalidProgressMessage(Post|Video $subject): string
+    {
+        return 'PostSyncer publish progress is invalid. Reconcile the '
+            .($subject instanceof Post ? 'post' : 'video').' before retrying.';
+    }
+
+    /**
+     * One correlated fail-closed event through the single recorder seam.
+     * Ids/stages/message only — never a config object, credential or body.
+     *
+     * @param  array<string, mixed>  $progress
+     */
+    private function recordInvalidProgressEvent(
+        Post|Video $subject,
+        string $invalid,
+        array $progress,
+        ?string $jobId,
+        ?string $operationId,
+        ?string $runToken,
+    ): void {
+        $this->recorder->record(new PublishEventData(
+            workspaceId: (int) $subject->workspace_id,
+            publishableType: $subject::class,
+            publishableId: (int) $subject->getKey(),
+            stage: 'invalid_progress',
+            jobId: $jobId,
+            operationId: $operationId
+                ?? (is_string($progress['operation_id'] ?? null) ? $progress['operation_id'] : null),
+            runToken: $runToken
+                ?? (is_string($progress['run_token'] ?? null) ? $progress['run_token'] : null),
+            payload: ['message' => $invalid],
+        ));
     }
 
     /**
