@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Publish Progress & Throughput
 status: executing
-stopped_at: Completed 03-01-PLAN.md
-last_updated: "2026-11-30T14:08:32.802Z"
+stopped_at: Completed 03-02-PLAN.md
+last_updated: "2026-11-30T14:27:32.935Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 03 execution started
-state_head: 9a9d9ae9bf6418bd10261f07f7ab3974731a25fe
+state_head: c92debbc76b9bfda9ccc3ca723c9c73c5a86ef66
 progress:
   total_phases: 11
   completed_phases: 2
   total_plans: 20
-  completed_plans: 14
+  completed_plans: 15
   percent: 18
 ---
 
@@ -41,7 +41,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 03 (Publish Progress & Throughput) — EXECUTING
-Plan: 2 of 7
+Plan: 3 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 03 execution started
 
@@ -76,6 +76,7 @@ Progress: [█░░░░░░░░░] 9%
 | Phase 01 P04 | 535 min | 3 tasks | 10 files |
 | Phase 01 P05 | 106 min | 3 tasks | 12 files |
 | Phase 03 P01 | 15 min | 3 tasks | 5 files |
+| Phase 03 P02 | 13min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -103,6 +104,10 @@ Recent decisions affecting current work:
 - [Phase 03]: Missing, partial or corrupt group rows fail closed before any mirror write with one correlated invalid_progress event recorded after the transaction
 - [Phase 03]: Resume validation checks the latest sequence per slot while identical-key replays remain no-ops even when payload hash drifts
 - [Phase 03]: The publish_progress JSON mirror stays write-only for legacy readers and no in-flight job is backfilled during Phase 3
+- [Phase 03]: Global cache-backed publish/sync buckets live inside the provider clients behind the existing Phase 2 contracts; no ProviderRateLimiter, Laravel named limiter, contract method or Action change (D-12, D-13, D-15).
+- [Phase 03]: Publish reserves 36 of the documented 60 requests/minute and sync 24, so a scheduled status-sync burst cannot spend the publish allowance; keys are provider plus job class only, never workspace or language.
+- [Phase 03]: Counters use a Carbon-derived fixed 60-second window so rollover is deterministic under a frozen clock; the existing multi-run sync tests keep their zero-wait contract.
+- [Phase 03]: A spent bucket raises a retryable 429 with a whole-second typed delay and emits a narrow provider_http event; no worker sleep and no results assignment (D-14, webhook-first settlement untouched).
 
 ### Pending Todos
 
@@ -124,6 +129,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T14:08:32.510Z
-Stopped at: Completed 03-01-PLAN.md
+Last session: 2026-11-30T14:27:32.648Z
+Stopped at: Completed 03-02-PLAN.md
 Resume file: None

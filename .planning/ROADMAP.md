@@ -113,12 +113,12 @@ Plans:
   2. A publish no longer holds a queue worker for up to 5 minutes on a single provider wait (bounded polls with job re-release, or provider webhook where supported)
   3. Scheduled status-sync cannot starve a queued publish of the provider rate-limit budget
   4. A multi-group post fans out per group with zero duplicate deliveries (duplicate guards verified under concurrent execution)
-**Plans**: 1/7 plans executed
+**Plans**: 2/7 plans executed
 
 Plans:
 **Wave 1**
 - [x] 03-01-PLAN.md — Normalize per-group progress into one polymorphic publish_groups table owned by PublishState (PUB-01)
-- [ ] 03-02-PLAN.md — Put global publish/sync rate-limit buckets inside the two provider clients (PUB-03)
+- [x] 03-02-PLAN.md — Put global publish/sync rate-limit buckets inside the two provider clients (PUB-03)
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 03-03-PLAN.md — Replace blocking PostSyncer provider waits with same-job re-release and a row-backed poll cap (PUB-02)
@@ -245,7 +245,7 @@ publishes are observable from day one; 10 needs 6+7+8(+9); 11 needs 8+9.
 |-------|----------------|--------|-----------|
 | 1. Publish Observability & Monitoring | 8/8 | Complete    | 2026-11-30 |
 | 2. Publish Path Decomposition | 5/5 | Complete    | 2026-11-30 |
-| 3. Publish Progress & Throughput | 1/7 | In Progress | - |
+| 3. Publish Progress & Throughput | 2/7 | In Progress | - |
 | 4. Routing & Multi-Tenancy Guardrails | 0/TBD | Not started | - |
 | 5. Workspace API Completeness | 0/TBD | Not started | - |
 | 6. Recurring Automation Engine | 0/TBD | Not started | - |
