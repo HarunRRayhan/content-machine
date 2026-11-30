@@ -1051,8 +1051,8 @@ class PublishPostAction
         $index = $current['index'];
         $group = $groups[$index] ?? null;
 
-        if (($progress['plan_hash'] ?? null) !== $plan['hash']
-            || ($progress['planned_groups'] ?? null) !== $plan['groups']) {
+        if (! PublishState::planHashMatches($progress, $plan)
+            || ! PublishState::planGroupsMatch($progress, $plan)) {
             throw new PostsyncerException(
                 'The stored PostSyncer plan no longer matches this post. Reconcile it before retrying.',
             );
@@ -1146,8 +1146,8 @@ class PublishPostAction
         $index = $current['index'];
         $group = $groups[$index] ?? null;
 
-        if (($progress['plan_hash'] ?? null) !== $plan['hash']
-            || ($progress['planned_groups'] ?? null) !== $plan['groups']) {
+        if (! PublishState::planHashMatches($progress, $plan)
+            || ! PublishState::planGroupsMatch($progress, $plan)) {
             throw new PostsyncerException(
                 'The stored PostSyncer plan no longer matches this post. Reconcile it before retrying.',
             );
@@ -1338,8 +1338,8 @@ class PublishPostAction
         $oldGroups = $this->planner->plan($post, $config, $oldOptions);
         $oldPlan = $this->planMetadata($config, $oldGroups, $oldOptions);
 
-        if (($progress['plan_hash'] ?? null) !== $oldPlan['hash']
-            || ($progress['planned_groups'] ?? null) !== $oldPlan['groups']) {
+        if (! PublishState::planHashMatches($progress, $oldPlan)
+            || ! PublishState::planGroupsMatch($progress, $oldPlan)) {
             throw new PostsyncerException(
                 'The stored PostSyncer plan no longer matches this post. Reconcile it before rebasing.',
             );
@@ -1608,8 +1608,8 @@ class PublishPostAction
             $oldGroups = $this->planner->plan($lockedPost, $oldConfig, $options);
             $oldPlan = $this->planMetadata($oldConfig, $oldGroups, $options);
 
-            if (($progress['plan_hash'] ?? null) !== $oldPlan['hash']
-                || ($progress['planned_groups'] ?? null) !== $oldPlan['groups']) {
+            if (! PublishState::planHashMatches($progress, $oldPlan)
+                || ! PublishState::planGroupsMatch($progress, $oldPlan)) {
                 throw new PostsyncerException(
                     'The stored PostSyncer plan no longer matches the current post or settings.'
                     .' Reconcile it before repairing the account mapping.'
@@ -1873,7 +1873,8 @@ class PublishPostAction
             $progress['options'],
         );
 
-        if ($storedHash === $currentPlan['hash'] && $storedGroups === $currentPlan['groups']) {
+        if (PublishState::planHashMatches($progress, $currentPlan)
+            && PublishState::planGroupsMatch($progress, $currentPlan)) {
             throw new PostsyncerException('The PostSyncer publish plan has not drifted.');
         }
 
@@ -1952,7 +1953,7 @@ class PublishPostAction
                 $this->planner->plan($lockedPost, $latestConfig, $latestProgress['options']),
                 $latestProgress['options'],
             );
-            if ($latestPlan['hash'] !== $currentPlan['hash']
+            if (! PublishState::planHashesMatch($latestPlan, $currentPlan)
                 || $latestPlan['groups'] !== $currentPlan['groups']) {
                 throw new PostsyncerException(
                     'The post changed while plan-drift recovery was running.'
@@ -2048,13 +2049,6 @@ class PublishPostAction
                 is_array($group->threadTweets) && $group->threadTweets !== [],
             );
         }
-    }
-
-    private function hasDefinitiveResponse(Throwable $exception): bool
-    {
-        return $exception instanceof PostsyncerException
-            && $exception->responseReceived
-            && ! $exception->outcomeUnknown;
     }
 
     /**
@@ -2160,66 +2154,6 @@ class PublishPostAction
             ['IN_QUEUE', 'PENDING', 'QUEUED'],
             true,
         );
-    }
-
-    /**
-     * Prefer the latest persisted progress, but never discard a local current
-     * group when its checkpoint write failed. Keeping that group is safer than
-     * replaying a create whose response may already have been accepted.
-     *
-     * @param  array<string, mixed>|null  $local
-     * @param  array<string, mixed>|null  $latest
-     * @return array<string, mixed>|null
-     */
-    private function failureProgress(?array $local, ?array $latest): ?array
-    {
-        if ($local === null) {
-            return $latest;
-        }
-
-        if ($latest === null
-            || ($local['operation_id'] ?? null) !== ($latest['operation_id'] ?? null)) {
-            return $local;
-        }
-
-        $merged = $latest;
-        $completed = $this->completedGroups($latest);
-        foreach ($this->completedGroups($local) as $localGroup) {
-            $index = $localGroup['index'] ?? null;
-            $groupKey = $localGroup['group_key'] ?? null;
-
-            if (is_int($index)
-                && is_string($groupKey)
-                && $this->completedGroup($completed, $index, $groupKey) === null) {
-                $completed[] = $localGroup;
-            }
-        }
-
-        usort(
-            $completed,
-            fn (array $left, array $right): int => ((int) ($left['index'] ?? 0))
-                <=> ((int) ($right['index'] ?? 0)),
-        );
-        $merged['completed_groups'] = $completed;
-
-        $localCurrent = $local['current'] ?? null;
-        $latestCurrent = $latest['current'] ?? null;
-        $localCurrentAlreadyCompleted = is_array($localCurrent)
-            && is_int($localCurrent['index'] ?? null)
-            && is_string($localCurrent['group_key'] ?? null)
-            && $this->completedGroup(
-                $completed,
-                $localCurrent['index'],
-                $localCurrent['group_key'],
-            ) !== null;
-
-        if (is_array($localCurrent)
-            && $latestCurrent === null
-            && ! $localCurrentAlreadyCompleted) {
-            $merged['current'] = $localCurrent;
-        }
-
-        return $merged;
     }
 
     /**
@@ -2800,7 +2734,7 @@ class PublishPostAction
      */
     private function lockTelegramRequest(Post $post, array $options): ?TelegramPostRequest
     {
-        return TelegramPublishRequests::lock($post, $this->telegramRequestId($options));
+        return PublishState::lockTelegramRequest($post, $options);
     }
 
     /**
@@ -2840,8 +2774,8 @@ class PublishPostAction
             $latestPlan = $this->planMetadata($latestConfig, $latestGroups, $options);
             $publishedGroups = $this->withBaseGroups($locked, $progress, $publishedGroups);
 
-            if ($latestPlan['hash'] !== ($progress['plan_hash'] ?? null)
-                || $latestPlan['groups'] !== ($progress['planned_groups'] ?? null)
+            if (! PublishState::planHashMatches($progress, $latestPlan)
+                || ! PublishState::planGroupsMatch($progress, $latestPlan)
             ) {
                 throw new PostsyncerException(
                     'The post changed while the PostSyncer publish was running. '
@@ -2881,11 +2815,7 @@ class PublishPostAction
      */
     private function telegramRequestId(array $options): ?int
     {
-        try {
-            return TelegramPublishRequests::idFrom($options);
-        } catch (InvalidArgumentException $exception) {
-            throw new PostsyncerException($exception->getMessage());
-        }
+        return PublishState::telegramRequestId($options);
     }
 
     /**
@@ -3246,19 +3176,7 @@ class PublishPostAction
 
     private function hasExistingPublicGroup(Post $post): bool
     {
-        $groups = $post->postsyncer['groups'] ?? null;
-
-        if (! is_array($groups)) {
-            return false;
-        }
-
-        foreach ($groups as $group) {
-            if (is_array($group) && $this->hasExistingPostId($group['post_id'] ?? null)) {
-                return true;
-            }
-        }
-
-        return false;
+        return PublishState::hasExistingPublicGroup($post);
     }
 
     /**
@@ -3304,84 +3222,28 @@ class PublishPostAction
         string $runToken,
         ?string $leaseId = null,
     ): bool {
-        $post->refresh();
-        if (! $this->runTokenMatches($post->publish_progress, $runToken)
-            || ($leaseId !== null && $post->publish_lease_id !== $leaseId)
-            || ($leaseId !== null
-                && ($post->publish_claimed_at === null
-                    || $post->publish_claimed_at->isBefore(now()->subSeconds(PublishPostJob::LEASE_SECONDS))))
-        ) {
-            return false;
-        }
-
         $post->loadMissing('workspace');
         $config = PostsyncerConfig::fromWorkspace($post->workspace);
-        $currentPlan = $this->planMetadata(
-            $config,
-            $this->planner->plan($post, $config, $options),
-            $options,
+
+        // The fail-closed hash check lives once in PublishState (staged until
+        // Plan 05 relocates it to PlanReconciler). planMetadata stays with the
+        // planner here so hashing remains byte-identical.
+        return (new PublishState($config, $post->workspace, $this->recorder))->assertPlanUnchanged(
+            $post,
+            $plan,
+            $runToken,
+            $leaseId,
+            function () use ($post, $options): array {
+                $post->loadMissing('workspace');
+                $currentConfig = PostsyncerConfig::fromWorkspace($post->workspace);
+
+                return $this->planMetadata(
+                    $currentConfig,
+                    $this->planner->plan($post, $currentConfig, $options),
+                    $options,
+                );
+            },
         );
-
-        if ($currentPlan['hash'] !== $plan['hash']
-            || $currentPlan['groups'] !== $plan['groups']) {
-            throw new PostsyncerException(
-                'The post changed while the PostSyncer publish was running. '
-                .'Retry requires a new publish plan.'
-            );
-        }
-
-        $post->refresh();
-
-        return $this->runTokenMatches($post->publish_progress, $runToken)
-            && ($leaseId === null || $post->publish_lease_id === $leaseId)
-            && ($leaseId === null
-                || ($post->publish_claimed_at !== null
-                    && $post->publish_claimed_at->isAfter(now()->subSeconds(PublishPostJob::LEASE_SECONDS))));
-    }
-
-    /**
-     * Persist a progress checkpoint only while this worker still owns the
-     * current run. The row lock makes the token check and write indivisible
-     * from a manual retry.
-     *
-     * @param  array<string, mixed>  $progress
-     */
-    private function saveProgressForRun(
-        Post $post,
-        array $progress,
-        string $runToken,
-        ?string $leaseId = null,
-    ): bool {
-        return DB::transaction(function () use ($post, $progress, $runToken, $leaseId): bool {
-            $lockedPost = Post::query()
-                ->whereKey($post->getKey())
-                ->lockForUpdate()
-                ->first();
-
-            if ($lockedPost === null
-                || (! $this->runTokenMatches($lockedPost->publish_progress, $runToken)
-                    && ! ($lockedPost->publish_progress === null
-                        && $lockedPost->publish_state === 'running'))
-                || ($lockedPost->approval_state ?? 'approved') !== 'approved'
-                || ($leaseId !== null && $lockedPost->publish_lease_id !== $leaseId)
-                || ($leaseId !== null
-                    && ($lockedPost->publish_claimed_at === null
-                        || $lockedPost->publish_claimed_at->isBefore(now()->subSeconds(PublishPostJob::LEASE_SECONDS))))) {
-                return false;
-            }
-
-            $request = $this->lockTelegramRequest($lockedPost, $progress['options'] ?? []);
-            if ($request !== null && $request->state !== TelegramPostRequest::APPROVED) {
-                return false;
-            }
-
-            $lockedPost->forceFill([
-                'publish_progress' => $progress,
-                'publish_claimed_at' => $leaseId === null ? $lockedPost->publish_claimed_at : now(),
-            ])->save();
-
-            return true;
-        });
     }
 
     /**
@@ -3400,7 +3262,10 @@ class PublishPostAction
         ?string $operationId = null,
         array $options = [],
     ): ?bool {
-        return DB::transaction(function () use (
+        $workspace = $post->workspace ?? new Workspace;
+        $state = new PublishState(PostsyncerConfig::fromWorkspace($workspace), $workspace, $this->recorder);
+
+        return $state->recordFailureForRun(
             $post,
             $runToken,
             $originalStatus,
@@ -3409,95 +3274,15 @@ class PublishPostAction
             $leaseId,
             $operationId,
             $options,
-        ): ?bool {
-            $lockedPost = Post::query()
-                ->whereKey($post->getKey())
-                ->lockForUpdate()
-                ->first();
-
-            if ($lockedPost === null
-                || (! $this->runTokenMatches($lockedPost->publish_progress, $runToken)
-                    && ! ($lockedPost->publish_progress === null
-                        && $lockedPost->publish_state === 'running'))) {
-                return null;
-            }
-
-            $latestProgress = $lockedPost->publish_progress;
-            if ($operationId !== null
-                && (! is_array($latestProgress) || ($latestProgress['operation_id'] ?? null) !== $operationId)
-            ) {
-                return null;
-            }
-
-            if ($leaseId !== null && $lockedPost->publish_lease_id !== $leaseId) {
-                return null;
-            }
-
-            if ($leaseId !== null
-                && ($lockedPost->publish_claimed_at === null
-                    || $lockedPost->publish_claimed_at->isBefore(now()->subSeconds(PublishPostJob::LEASE_SECONDS)))) {
-                return null;
-            }
-
-            if ($lockedPost->publish_state === 'succeeded'
-                && $this->hasExistingPublicGroup($lockedPost)) {
-                return null;
-            }
-
-            $failedProgress = $this->failureProgress(
-                $localProgress,
-                is_array($latestProgress) ? $latestProgress : null,
-            );
-
-            // A definitive create rejection is safe to retry, but the media
-            // registration is not. Keep its ids so the next attempt creates
-            // with the already-registered media instead of uploading again.
-            if ($this->hasDefinitiveResponse($exception) && is_array($failedProgress)) {
-                $current = $failedProgress['current'] ?? null;
-
-                if (is_array($current)
-                    && in_array(($current['phase'] ?? null), ['creating', 'retryable'], true)
-                    && ($current['media_ids'] ?? []) !== []) {
-                    $current['phase'] = 'retryable';
-                    $failedProgress['current'] = $current;
-                } elseif (! is_array($current)
-                    || ($current['phase'] ?? null) !== 'uploading'
-                    || ($exception instanceof PostsyncerException && $exception->safeToRetry)) {
-                    $failedProgress['current'] = null;
-                }
-            }
-
-            $unknownOutcome = false;
-            if (is_array($failedProgress)) {
-                $unknownOutcome = $this->hasUnknownCurrent($failedProgress)
-                    || ($failedProgress['state'] ?? null) === 'uncertain';
-                $failedProgress['state'] = $unknownOutcome ? 'uncertain' : 'failed';
-            }
-
-            $error = $exception->getMessage();
-            if ($unknownOutcome) {
-                $phase = is_array($failedProgress['current'] ?? null)
-                    ? ($failedProgress['current']['phase'] ?? null)
-                    : null;
-                $message = $phase === 'uploading'
-                    ? 'PostSyncer media upload outcome is uncertain. Inspect and clean up PostSyncer media before retrying. '
-                    : 'PostSyncer create outcome is uncertain. Reconcile PostSyncer before retrying. ';
-                $error = $message.$error;
-            }
-
-            $lockedPost->forceFill([
-                'status' => $originalStatus,
-                'publish_state' => 'failed',
-                'publish_error' => $error,
-                'publish_progress' => $failedProgress,
-                'publish_claimed_at' => null,
-                'publish_lease_id' => null,
-            ])->save();
-
-            $this->updateTelegramPostRequests($lockedPost, TelegramPostRequest::FAILED, $error, $options);
-
-            return $unknownOutcome;
-        });
+            function (Post $locked, string $error, array $opts): void {
+                $this->updateTelegramPostRequests(
+                    $locked,
+                    TelegramPostRequest::FAILED,
+                    $error,
+                    $opts,
+                );
+            },
+        );
     }
 
     /**
@@ -3505,8 +3290,7 @@ class PublishPostAction
      */
     private function hasRunToken(?array $progress): bool
     {
-        return is_string($progress['run_token'] ?? null)
-            && trim($progress['run_token']) !== '';
+        return PublishState::hasRunToken($progress);
     }
 
     /**
@@ -3514,8 +3298,7 @@ class PublishPostAction
      */
     private function runTokenMatches(?array $progress, string $runToken): bool
     {
-        return $this->hasRunToken($progress)
-            && hash_equals((string) $progress['run_token'], $runToken);
+        return PublishState::runTokenMatches($progress, $runToken);
     }
 
     /**
@@ -3534,94 +3317,22 @@ class PublishPostAction
         array $groups,
         ?string $leaseId = null,
     ): ?array {
-        if ($existing === null) {
-            $progress = [
-                'version' => 1,
-                'operation_id' => (string) Str::uuid(),
-                'run_token' => $runToken,
-                'options' => $plan['options'],
-                'plan_hash' => $plan['hash'],
-                'planned_groups' => $plan['groups'],
-                'completed_groups' => [],
-                'current' => null,
-                'state' => 'running',
-            ];
-
-            if (! $this->saveProgressForRun($post, $progress, $runToken, $leaseId)) {
-                return null;
-            }
-
-            return $progress;
-        }
-
-        $this->assertProgressShape($existing);
-
-        $legacyAccountFailure = LegacyPublishProgress::isMissingAccountFailure(
-            $publishError,
+        // The progress shape, stored-plan reconciliation and checkpoint RMW
+        // live once in PublishState; only planner-owned hashing/legacy repair
+        // remains here (staged until Plan 05 moves it to PlanReconciler).
+        return (new PublishState($config, $post->workspace, $this->recorder))->prepareProgress(
+            $post,
             $existing,
+            $plan,
+            $runToken,
+            $publishError,
+            $groups,
+            $leaseId,
+            fn (array $progress, array $plan, PostsyncerConfig $config, array $groups): array => $this->repairLegacyAccountProgress($progress, $plan, $config, $groups),
+            fn (?array $storedOptions, array $planOptions): bool => is_array($storedOptions)
+                && $this->canonicalJson($this->normalizeOptions($storedOptions))
+                    === $this->canonicalJson($planOptions),
         );
-
-        if ($legacyAccountFailure) {
-            $existing = $this->repairLegacyAccountProgress($existing, $plan, $config, $groups);
-        }
-
-        if (! $legacyAccountFailure
-            && ($this->hasUnknownCurrent($existing)
-                || ($existing['state'] ?? null) === 'uncertain')) {
-            throw new PostsyncerException(
-                'A PostSyncer media upload or create has an unknown outcome. Resolve it before retrying.'
-            );
-        }
-
-        $storedOptions = $existing['options'] ?? null;
-        if (! is_array($storedOptions)
-            || $this->canonicalJson($this->normalizeOptions($storedOptions))
-                !== $this->canonicalJson($plan['options'])) {
-            throw new PostsyncerException(
-                'The publish options changed since this operation started. '
-                .'Reconcile the existing PostSyncer posts before retrying.'
-            );
-        }
-
-        $storedHash = $existing['plan_hash'] ?? null;
-        $storedGroups = $existing['planned_groups'] ?? null;
-
-        if ($storedHash === null) {
-            if ($storedGroups !== []
-                || $this->completedGroups($existing) !== []
-                || ($existing['current'] ?? null) !== null) {
-                throw new PostsyncerException(
-                    'PostSyncer publish progress has no plan metadata. Reconcile it before retrying.'
-                );
-            }
-
-            $existing['plan_hash'] = $plan['hash'];
-            $existing['planned_groups'] = $plan['groups'];
-        } elseif (! is_string($storedHash)
-            || $storedHash !== $plan['hash']
-            || $storedGroups !== $plan['groups']) {
-            if ($this->completedGroups($existing) === []
-                && ($existing['current'] ?? null) === null) {
-                $existing['plan_hash'] = $plan['hash'];
-                $existing['planned_groups'] = $plan['groups'];
-            } else {
-                throw new PostsyncerException(
-                    'The publish plan changed since this operation started. '
-                    .'Reconcile the existing PostSyncer posts before retrying.'
-                );
-            }
-        }
-
-        $this->assertCompletedGroupsBelongToPlan($existing, $plan['groups']);
-
-        $existing['run_token'] = $runToken;
-        $existing['options'] = $plan['options'];
-        $existing['state'] = 'running';
-        if (! $this->saveProgressForRun($post, $existing, $runToken, $leaseId)) {
-            return null;
-        }
-
-        return $existing;
     }
 
     /**
@@ -3730,96 +3441,11 @@ class PublishPostAction
      */
     private function assertProgressShape(array $progress): void
     {
-        $state = $progress['state'] ?? null;
-        $plannedGroups = $progress['planned_groups'] ?? null;
-        $completedGroups = $progress['completed_groups'] ?? null;
-
-        if (($progress['version'] ?? null) !== 1
-            || ! is_string($progress['operation_id'] ?? null)
-            || trim($progress['operation_id']) === ''
-            || ! in_array($state, ['queued', 'running', 'failed', 'succeeded', 'uncertain'], true)
-            || ! is_array($progress['options'] ?? null)
-            || ! is_array($plannedGroups)
-            || ! is_array($completedGroups)) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress is invalid. Reconcile the post before retrying.'
-            );
-        }
-
-        if (array_key_exists('run_token', $progress)
-            && (! is_string($progress['run_token']) || trim($progress['run_token']) === '')) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress is invalid. Reconcile the post before retrying.'
-            );
-        }
-
-        foreach ($plannedGroups as $planned) {
-            if (! is_array($planned)
-                || ! is_int($planned['index'] ?? null)
-                || ! is_string($planned['group_key'] ?? null)
-                || trim($planned['group_key']) === '') {
-                throw new PostsyncerException(
-                    'PostSyncer publish progress is invalid. Reconcile the post before retrying.'
-                );
-            }
-        }
-
-        foreach ($completedGroups as $completed) {
-            if (! is_array($completed)
-                || ! is_int($completed['index'] ?? null)
-                || ! is_string($completed['group_key'] ?? null)
-                || ! $this->hasExistingPostId($completed['post_id'] ?? null)
-                || (array_key_exists('expected_payload', $completed)
-                    && ! is_array($completed['expected_payload']))) {
-                throw new PostsyncerException(
-                    'PostSyncer publish progress is invalid. Reconcile the post before retrying.'
-                );
-            }
-        }
-
-        $current = $progress['current'] ?? null;
-        if ($current !== null
-            && (! is_array($current)
-                || ! is_int($current['index'] ?? null)
-                || ! is_string($current['group_key'] ?? null)
-                || ! is_string($current['idempotency_key'] ?? null)
-                || trim($current['idempotency_key']) === ''
-                || ! in_array(($current['phase'] ?? null), ['uploading', 'creating', 'retryable'], true)
-                || ! is_array($current['media_ids'] ?? null)
-                || (array_key_exists('media_urls', $current)
-                    && ! is_array($current['media_urls']))
-                || (array_key_exists('expected_payload', $current)
-                    && ! is_array($current['expected_payload'])))) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress is invalid. Reconcile the post before retrying.'
-            );
-        }
-
-        if (is_array($current) && ($current['phase'] ?? null) === 'uploading'
-            && (! is_array($current['media_urls'] ?? null) || $current['media_urls'] === [])) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress is invalid. Reconcile the post before retrying.'
-            );
-        }
-
-        if (array_key_exists('supplemental_groups', $progress)
-            && ! is_array($progress['supplemental_groups'])) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress has invalid supplemental groups.'
-            );
-        }
-
-        foreach ($this->supplementalGroups($progress) as $supplemental) {
-            if (! $this->hasExistingPostId($supplemental['post_id'] ?? null)
-                || ! is_string($supplemental['status'] ?? null)
-                || ! is_string($supplemental['language'] ?? null)
-                || ! is_array($supplemental['platforms'] ?? null)
-                || $supplemental['platforms'] === []) {
-                throw new PostsyncerException(
-                    'PostSyncer publish progress has invalid supplemental groups.'
-                );
-            }
-        }
+        PublishState::assertProgressShape(
+            'post',
+            $progress,
+            fn (array $progress): array => $this->supplementalGroups($progress),
+        );
     }
 
     /**
@@ -3828,11 +3454,7 @@ class PublishPostAction
      */
     private function completedGroups(array $progress): array
     {
-        $groups = $progress['completed_groups'] ?? [];
-
-        return is_array($groups)
-            ? array_values(array_filter($groups, static fn (mixed $group): bool => is_array($group)))
-            : [];
+        return PublishState::completedGroups($progress);
     }
 
     /**
@@ -3854,26 +3476,7 @@ class PublishPostAction
      */
     private function assertCompletedGroupsBelongToPlan(array $progress, array $plannedGroups): void
     {
-        $seen = [];
-
-        foreach ($this->completedGroups($progress) as $completed) {
-            $index = $completed['index'] ?? null;
-            $key = $completed['group_key'] ?? null;
-            $planned = is_int($index) ? ($plannedGroups[$index] ?? null) : null;
-
-            if (! is_int($index)
-                || ! is_string($key)
-                || isset($seen[$index])
-                || ! is_array($planned)
-                || $planned['group_key'] !== $key) {
-                throw new PostsyncerException(
-                    'Existing PostSyncer progress does not match this publish plan. '
-                    .'Reconcile it before retrying.'
-                );
-            }
-
-            $seen[$index] = true;
-        }
+        PublishState::assertCompletedGroupsBelongToPlan($progress, $plannedGroups);
     }
 
     /**
@@ -4082,12 +3685,7 @@ class PublishPostAction
      */
     private function hasUnknownCurrent(array $progress): bool
     {
-        if (! array_key_exists('current', $progress) || $progress['current'] === null) {
-            return false;
-        }
-
-        return ! is_array($progress['current'])
-            || ($progress['current']['phase'] ?? null) !== 'retryable';
+        return PublishState::hasUnknownCurrent($progress);
     }
 
     /**
@@ -4226,18 +3824,12 @@ class PublishPostAction
 
     private function hasExistingPostId(mixed $postId): bool
     {
-        if (is_int($postId) || is_float($postId)) {
-            return $postId > 0;
-        }
-
-        return is_string($postId) && trim($postId) !== '';
+        return PublishState::hasExistingPostId($postId);
     }
 
     private function hasNumericPostId(mixed $postId): bool
     {
-        return is_int($postId)
-            ? $postId > 0
-            : is_string($postId) && ctype_digit($postId) && (int) $postId > 0;
+        return PublishState::hasNumericPostId($postId);
     }
 
     /**

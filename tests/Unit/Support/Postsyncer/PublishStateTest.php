@@ -155,7 +155,7 @@ class PublishStateTest extends TestCase
             $plan,
             'tok-1',
             null,
-            fn (): array => $plan,
+            fn (): array => [...$plan, 'options' => []],
         ));
 
         $this->expectException(PostsyncerException::class);
@@ -167,7 +167,7 @@ class PublishStateTest extends TestCase
             $plan,
             'tok-1',
             null,
-            fn (): array => ['hash' => 'hash-changed', 'groups' => $plan['groups']],
+            fn (): array => ['hash' => 'hash-changed', 'groups' => $plan['groups'], 'options' => []],
         );
     }
 
@@ -313,7 +313,7 @@ class PublishStateTest extends TestCase
             $plan,
             'tok-video-1',
             null,
-            fn (): array => $plan,
+            fn (): array => [...$plan, 'options' => []],
         ));
 
         $this->expectException(PostsyncerException::class);
@@ -325,7 +325,7 @@ class PublishStateTest extends TestCase
             $plan,
             'tok-video-1',
             null,
-            fn (): array => ['hash' => 'hash-video-changed', 'groups' => []],
+            fn (): array => ['hash' => 'hash-video-changed', 'groups' => [], 'options' => []],
         );
     }
 

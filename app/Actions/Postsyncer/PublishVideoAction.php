@@ -8,7 +8,6 @@ use App\Data\Observability\PublishEventData;
 use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
-use App\Support\Postsyncer\LegacyPublishProgress;
 use App\Support\Postsyncer\PostsyncerClient;
 use App\Support\Postsyncer\PostsyncerClientFactory;
 use App\Support\Postsyncer\PostsyncerConfig;
@@ -335,7 +334,7 @@ class PublishVideoAction
                 $latestGroups = $this->planner->plan($lockedVideo, $latestConfig, $options);
                 $latestPlan = $this->planMetadata($latestConfig, $latestGroups, $options);
 
-                if ($latestPlan['hash'] !== $plan['hash']
+                if (! PublishState::planHashesMatch($latestPlan, $plan)
                     || $latestPlan['groups'] !== $plan['groups']) {
                     throw new PostsyncerException(
                         'The video changed while the PostSyncer publish was running. '
@@ -673,8 +672,8 @@ class PublishVideoAction
         $index = $current['index'];
         $group = $groups[$index] ?? null;
 
-        if (($progress['plan_hash'] ?? null) !== $plan['hash']
-            || ($progress['planned_groups'] ?? null) !== $plan['groups']) {
+        if (! PublishState::planHashMatches($progress, $plan)
+            || ! PublishState::planGroupsMatch($progress, $plan)) {
             throw new PostsyncerException(
                 'The stored PostSyncer plan no longer matches this video. Reconcile it before retrying.'
             );
@@ -795,8 +794,8 @@ class PublishVideoAction
         $index = $current['index'];
         $group = $groups[$index] ?? null;
 
-        if (($progress['plan_hash'] ?? null) !== $plan['hash']
-            || ($progress['planned_groups'] ?? null) !== $plan['groups']) {
+        if (! PublishState::planHashMatches($progress, $plan)
+            || ! PublishState::planGroupsMatch($progress, $plan)) {
             throw new PostsyncerException(
                 'The stored PostSyncer plan no longer matches this video. Reconcile it before retrying.'
             );
@@ -900,7 +899,8 @@ class PublishVideoAction
             $progress['options'],
         );
 
-        if ($storedHash === $currentPlan['hash'] && $storedGroups === $currentPlan['groups']) {
+        if (PublishState::planHashMatches($progress, $currentPlan)
+            && PublishState::planGroupsMatch($progress, $currentPlan)) {
             throw new PostsyncerException('The PostSyncer publish plan has not drifted.');
         }
 
@@ -975,7 +975,7 @@ class PublishVideoAction
                 $this->planner->plan($lockedVideo, $latestConfig, $latestProgress['options']),
                 $latestProgress['options'],
             );
-            if ($latestPlan['hash'] !== $currentPlan['hash']
+            if (! PublishState::planHashesMatch($latestPlan, $currentPlan)
                 || $latestPlan['groups'] !== $currentPlan['groups']) {
                 throw new PostsyncerException(
                     'The video changed while plan-drift recovery was running.'
@@ -1135,26 +1135,7 @@ class PublishVideoAction
 
     private function hasExistingPublicGroup(Video $video): bool
     {
-        $groups = $video->postsyncer['groups'] ?? null;
-
-        if (! is_array($groups)) {
-            return false;
-        }
-
-        foreach ($groups as $group) {
-            if (is_array($group) && $this->hasExistingPostId($group['post_id'] ?? null)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private function hasDefinitiveResponse(Throwable $exception): bool
-    {
-        return $exception instanceof PostsyncerException
-            && $exception->responseReceived
-            && ! $exception->outcomeUnknown;
+        return PublishState::hasExistingPublicGroup($video);
     }
 
     /**
@@ -1270,57 +1251,6 @@ class PublishVideoAction
      * @param  array<string, mixed>|null  $latest
      * @return array<string, mixed>|null
      */
-    private function failureProgress(?array $local, ?array $latest): ?array
-    {
-        if ($local === null) {
-            return $latest;
-        }
-
-        if ($latest === null
-            || ($local['operation_id'] ?? null) !== ($latest['operation_id'] ?? null)) {
-            return $local;
-        }
-
-        $merged = $latest;
-        $completed = $this->completedGroups($latest);
-        foreach ($this->completedGroups($local) as $localGroup) {
-            $index = $localGroup['index'] ?? null;
-            $groupKey = $localGroup['group_key'] ?? null;
-
-            if (is_int($index)
-                && is_string($groupKey)
-                && $this->completedGroup($completed, $index, $groupKey) === null) {
-                $completed[] = $localGroup;
-            }
-        }
-
-        usort(
-            $completed,
-            fn (array $left, array $right): int => ((int) ($left['index'] ?? 0))
-                <=> ((int) ($right['index'] ?? 0)),
-        );
-        $merged['completed_groups'] = $completed;
-
-        $localCurrent = $local['current'] ?? null;
-        $latestCurrent = $latest['current'] ?? null;
-        $localCurrentAlreadyCompleted = is_array($localCurrent)
-            && is_int($localCurrent['index'] ?? null)
-            && is_string($localCurrent['group_key'] ?? null)
-            && $this->completedGroup(
-                $completed,
-                $localCurrent['index'],
-                $localCurrent['group_key'],
-            ) !== null;
-
-        if (is_array($localCurrent)
-            && $latestCurrent === null
-            && ! $localCurrentAlreadyCompleted) {
-            $merged['current'] = $localCurrent;
-        }
-
-        return $merged;
-    }
-
     /**
      * @param  array<string, mixed>  $remote
      * @param  list<int|string>  $mediaIds
@@ -1726,30 +1656,28 @@ class PublishVideoAction
         array $plan,
         string $runToken,
     ): bool {
-        $video->refresh();
-        if (! $this->runTokenMatches($video->publish_progress, $runToken)) {
-            return false;
-        }
-
         $video->loadMissing('workspace');
         $config = PostsyncerConfig::fromWorkspace($video->workspace);
-        $currentPlan = $this->planMetadata(
-            $config,
-            $this->planner->plan($video, $config, $options),
-            $options,
+
+        // The fail-closed hash check lives once in PublishState (staged until
+        // Plan 05 relocates it to PlanReconciler). planMetadata stays with the
+        // planner here so hashing remains byte-identical.
+        return (new PublishState($config, $video->workspace, $this->recorder))->assertPlanUnchanged(
+            $video,
+            $plan,
+            $runToken,
+            null,
+            function () use ($video, $options): array {
+                $video->loadMissing('workspace');
+                $currentConfig = PostsyncerConfig::fromWorkspace($video->workspace);
+
+                return $this->planMetadata(
+                    $currentConfig,
+                    $this->planner->plan($video, $currentConfig, $options),
+                    $options,
+                );
+            },
         );
-
-        if ($currentPlan['hash'] !== $plan['hash']
-            || $currentPlan['groups'] !== $plan['groups']) {
-            throw new PostsyncerException(
-                'The video changed while the PostSyncer publish was running. '
-                .'Retry requires a new publish plan.'
-            );
-        }
-
-        $video->refresh();
-
-        return $this->runTokenMatches($video->publish_progress, $runToken);
     }
 
     private function startRun(Video $video, string $runToken): bool
@@ -1797,34 +1725,6 @@ class PublishVideoAction
     }
 
     /**
-     * Persist a progress checkpoint only while this worker still owns the
-     * current run. The row lock makes the token check and write indivisible
-     * from a manual retry.
-     *
-     * @param  array<string, mixed>  $progress
-     */
-    private function saveProgressForRun(Video $video, array $progress, string $runToken): bool
-    {
-        return DB::transaction(function () use ($video, $progress, $runToken): bool {
-            $lockedVideo = Video::query()
-                ->whereKey($video->getKey())
-                ->lockForUpdate()
-                ->first();
-
-            if ($lockedVideo === null
-                || (! $this->runTokenMatches($lockedVideo->publish_progress, $runToken)
-                    && ! ($lockedVideo->publish_progress === null
-                        && $lockedVideo->publish_state === 'running'))) {
-                return false;
-            }
-
-            $lockedVideo->update(['publish_progress' => $progress]);
-
-            return true;
-        });
-    }
-
-    /**
      * @param  array<string, mixed>|null  $localProgress
      * @return bool|null True/false is whether the failure has an uncertain
      *                   outcome; null means the worker no longer owns the run.
@@ -1836,81 +1736,16 @@ class PublishVideoAction
         ?array $localProgress,
         Throwable $exception,
     ): ?bool {
-        return DB::transaction(function () use (
+        $workspace = $video->workspace ?? new Workspace;
+        $state = new PublishState(PostsyncerConfig::fromWorkspace($workspace), $workspace, $this->recorder);
+
+        return $state->recordFailureForRun(
             $video,
             $runToken,
             $originalStatus,
             $localProgress,
             $exception,
-        ): ?bool {
-            $lockedVideo = Video::query()
-                ->whereKey($video->getKey())
-                ->lockForUpdate()
-                ->first();
-
-            if ($lockedVideo === null
-                || (! $this->runTokenMatches($lockedVideo->publish_progress, $runToken)
-                    && ! ($lockedVideo->publish_progress === null
-                        && $lockedVideo->publish_state === 'running'))) {
-                return null;
-            }
-
-            if ($lockedVideo->publish_state === 'succeeded'
-                && $this->hasExistingPublicGroup($lockedVideo)) {
-                return null;
-            }
-
-            $latestProgress = $lockedVideo->publish_progress;
-            $failedProgress = $this->failureProgress(
-                $localProgress,
-                is_array($latestProgress) ? $latestProgress : null,
-            );
-
-            // A definitive create rejection is safe to retry, but the media
-            // registration is not. Keep its ids so the next attempt creates
-            // with the already-registered media instead of uploading again.
-            if ($this->hasDefinitiveResponse($exception) && is_array($failedProgress)) {
-                $current = $failedProgress['current'] ?? null;
-
-                if (is_array($current)
-                    && in_array(($current['phase'] ?? null), ['creating', 'retryable'], true)
-                    && ($current['media_ids'] ?? []) !== []) {
-                    $current['phase'] = 'retryable';
-                    $failedProgress['current'] = $current;
-                } elseif (! is_array($current)
-                    || ($current['phase'] ?? null) !== 'uploading'
-                    || ($exception instanceof PostsyncerException && $exception->safeToRetry)) {
-                    $failedProgress['current'] = null;
-                }
-            }
-
-            $unknownOutcome = false;
-            if (is_array($failedProgress)) {
-                $unknownOutcome = $this->hasUnknownCurrent($failedProgress)
-                    || ($failedProgress['state'] ?? null) === 'uncertain';
-                $failedProgress['state'] = $unknownOutcome ? 'uncertain' : 'failed';
-            }
-
-            $error = $exception->getMessage();
-            if ($unknownOutcome) {
-                $phase = is_array($failedProgress['current'] ?? null)
-                    ? ($failedProgress['current']['phase'] ?? null)
-                    : null;
-                $message = $phase === 'uploading'
-                    ? 'PostSyncer media upload outcome is uncertain. Inspect and clean up PostSyncer media before retrying. '
-                    : 'PostSyncer create outcome is uncertain. Reconcile PostSyncer before retrying. ';
-                $error = $message.$error;
-            }
-
-            $lockedVideo->forceFill([
-                'status' => $originalStatus,
-                'publish_state' => 'failed',
-                'publish_error' => $error,
-                'publish_progress' => $failedProgress,
-            ])->save();
-
-            return $unknownOutcome;
-        });
+        );
     }
 
     /**
@@ -1918,8 +1753,7 @@ class PublishVideoAction
      */
     private function hasRunToken(?array $progress): bool
     {
-        return is_string($progress['run_token'] ?? null)
-            && trim($progress['run_token']) !== '';
+        return PublishState::hasRunToken($progress);
     }
 
     /**
@@ -1927,8 +1761,7 @@ class PublishVideoAction
      */
     private function runTokenMatches(?array $progress, string $runToken): bool
     {
-        return $this->hasRunToken($progress)
-            && hash_equals((string) $progress['run_token'], $runToken);
+        return PublishState::runTokenMatches($progress, $runToken);
     }
 
     /**
@@ -1988,94 +1821,22 @@ class PublishVideoAction
         PostsyncerConfig $config,
         array $groups,
     ): ?array {
-        if ($existing === null) {
-            $progress = [
-                'version' => 1,
-                'operation_id' => (string) Str::uuid(),
-                'run_token' => $runToken,
-                'options' => $plan['options'],
-                'plan_hash' => $plan['hash'],
-                'planned_groups' => $plan['groups'],
-                'completed_groups' => [],
-                'current' => null,
-                'state' => 'running',
-            ];
-
-            if (! $this->saveProgressForRun($video, $progress, $runToken)) {
-                return null;
-            }
-
-            return $progress;
-        }
-
-        $this->assertProgressShape($existing);
-
-        $legacyAccountFailure = LegacyPublishProgress::isMissingAccountFailure(
-            $publishError,
+        // The progress shape, stored-plan reconciliation and checkpoint RMW
+        // live once in PublishState; only planner-owned hashing/legacy repair
+        // remains here (staged until Plan 05 moves it to PlanReconciler).
+        return (new PublishState($config, $video->workspace, $this->recorder))->prepareProgress(
+            $video,
             $existing,
+            $plan,
+            $runToken,
+            $publishError,
+            $groups,
+            null,
+            fn (array $progress, array $plan, PostsyncerConfig $config, array $groups): array => $this->repairLegacyAccountProgress($progress, $plan, $config, $groups),
+            fn (?array $storedOptions, array $planOptions): bool => is_array($storedOptions)
+                && $this->canonicalJson($this->normalizeOptions($storedOptions))
+                    === $this->canonicalJson($planOptions),
         );
-
-        if ($legacyAccountFailure) {
-            $existing = $this->repairLegacyAccountProgress($existing, $plan, $config, $groups);
-        }
-
-        if (! $legacyAccountFailure
-            && ($this->hasUnknownCurrent($existing)
-                || ($existing['state'] ?? null) === 'uncertain')) {
-            throw new PostsyncerException(
-                'A PostSyncer media upload or create has an unknown outcome. Resolve it before retrying.'
-            );
-        }
-
-        $storedOptions = $existing['options'] ?? null;
-        if (! is_array($storedOptions)
-            || $this->canonicalJson($this->normalizeOptions($storedOptions))
-                !== $this->canonicalJson($plan['options'])) {
-            throw new PostsyncerException(
-                'The publish options changed since this operation started. '
-                .'Reconcile the existing PostSyncer posts before retrying.'
-            );
-        }
-
-        $storedHash = $existing['plan_hash'] ?? null;
-        $storedGroups = $existing['planned_groups'] ?? null;
-
-        if ($storedHash === null) {
-            if ($storedGroups !== []
-                || $this->completedGroups($existing) !== []
-                || ($existing['current'] ?? null) !== null) {
-                throw new PostsyncerException(
-                    'PostSyncer publish progress has no plan metadata. Reconcile it before retrying.'
-                );
-            }
-
-            $existing['plan_hash'] = $plan['hash'];
-            $existing['planned_groups'] = $plan['groups'];
-        } elseif (! is_string($storedHash)
-            || $storedHash !== $plan['hash']
-            || $storedGroups !== $plan['groups']) {
-            if ($this->completedGroups($existing) === []
-                && ($existing['current'] ?? null) === null) {
-                $existing['plan_hash'] = $plan['hash'];
-                $existing['planned_groups'] = $plan['groups'];
-            } else {
-                throw new PostsyncerException(
-                    'The publish plan changed since this operation started. '
-                    .'Reconcile the existing PostSyncer posts before retrying.'
-                );
-            }
-        }
-
-        $this->assertCompletedGroupsBelongToPlan($existing, $plan['groups']);
-
-        $existing['run_token'] = $runToken;
-        $existing['options'] = $plan['options'];
-        $existing['state'] = 'running';
-        if (! $this->saveProgressForRun($video, $existing, $runToken)) {
-            return null;
-        }
-
-        return $existing;
     }
 
     /**
@@ -2184,77 +1945,7 @@ class PublishVideoAction
      */
     private function assertProgressShape(array $progress): void
     {
-        $state = $progress['state'] ?? null;
-        $plannedGroups = $progress['planned_groups'] ?? null;
-        $completedGroups = $progress['completed_groups'] ?? null;
-
-        if (($progress['version'] ?? null) !== 1
-            || ! is_string($progress['operation_id'] ?? null)
-            || trim($progress['operation_id']) === ''
-            || ! in_array($state, ['queued', 'running', 'failed', 'succeeded', 'uncertain'], true)
-            || ! is_array($progress['options'] ?? null)
-            || ! is_array($plannedGroups)
-            || ! is_array($completedGroups)) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress is invalid. Reconcile the video before retrying.'
-            );
-        }
-
-        if (array_key_exists('run_token', $progress)
-            && (! is_string($progress['run_token']) || trim($progress['run_token']) === '')) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress is invalid. Reconcile the video before retrying.'
-            );
-        }
-
-        foreach ($plannedGroups as $planned) {
-            if (! is_array($planned)
-                || ! is_int($planned['index'] ?? null)
-                || ! is_string($planned['group_key'] ?? null)
-                || trim($planned['group_key']) === '') {
-                throw new PostsyncerException(
-                    'PostSyncer publish progress is invalid. Reconcile the video before retrying.'
-                );
-            }
-        }
-
-        foreach ($completedGroups as $completed) {
-            if (! is_array($completed)
-                || ! is_int($completed['index'] ?? null)
-                || ! is_string($completed['group_key'] ?? null)
-                || ! $this->hasExistingPostId($completed['post_id'] ?? null)
-                || (array_key_exists('expected_payload', $completed)
-                    && ! is_array($completed['expected_payload']))) {
-                throw new PostsyncerException(
-                    'PostSyncer publish progress is invalid. Reconcile the video before retrying.'
-                );
-            }
-        }
-
-        $current = $progress['current'] ?? null;
-        if ($current !== null
-            && (! is_array($current)
-                || ! is_int($current['index'] ?? null)
-                || ! is_string($current['group_key'] ?? null)
-                || ! is_string($current['idempotency_key'] ?? null)
-                || trim($current['idempotency_key']) === ''
-                || ! in_array(($current['phase'] ?? null), ['uploading', 'creating', 'retryable'], true)
-                || ! is_array($current['media_ids'] ?? null)
-                || (array_key_exists('media_urls', $current)
-                    && ! is_array($current['media_urls']))
-                || (array_key_exists('expected_payload', $current)
-                    && ! is_array($current['expected_payload'])))) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress is invalid. Reconcile the video before retrying.'
-            );
-        }
-
-        if (is_array($current) && ($current['phase'] ?? null) === 'uploading'
-            && (! is_array($current['media_urls'] ?? null) || $current['media_urls'] === [])) {
-            throw new PostsyncerException(
-                'PostSyncer publish progress is invalid. Reconcile the video before retrying.'
-            );
-        }
+        PublishState::assertProgressShape('video', $progress);
     }
 
     /**
@@ -2263,11 +1954,7 @@ class PublishVideoAction
      */
     private function completedGroups(array $progress): array
     {
-        $groups = $progress['completed_groups'] ?? [];
-
-        return is_array($groups)
-            ? array_values(array_filter($groups, static fn (mixed $group): bool => is_array($group)))
-            : [];
+        return PublishState::completedGroups($progress);
     }
 
     /**
@@ -2276,26 +1963,7 @@ class PublishVideoAction
      */
     private function assertCompletedGroupsBelongToPlan(array $progress, array $plannedGroups): void
     {
-        $seen = [];
-
-        foreach ($this->completedGroups($progress) as $completed) {
-            $index = $completed['index'] ?? null;
-            $key = $completed['group_key'] ?? null;
-            $planned = is_int($index) ? ($plannedGroups[$index] ?? null) : null;
-
-            if (! is_int($index)
-                || ! is_string($key)
-                || isset($seen[$index])
-                || ! is_array($planned)
-                || $planned['group_key'] !== $key) {
-                throw new PostsyncerException(
-                    'Existing PostSyncer progress does not match this video publish plan. '
-                    .'Reconcile it before retrying.'
-                );
-            }
-
-            $seen[$index] = true;
-        }
+        PublishState::assertCompletedGroupsBelongToPlan($progress, $plannedGroups, 'video');
     }
 
     /**
@@ -2473,22 +2141,6 @@ class PublishVideoAction
         return $canonical;
     }
 
-    /**
-     * A current group means the external create may have happened without a
-     * response being persisted. Replaying it would be unsafe.
-     *
-     * @param  array<string, mixed>  $progress
-     */
-    private function hasUnknownCurrent(array $progress): bool
-    {
-        if (! array_key_exists('current', $progress) || $progress['current'] === null) {
-            return false;
-        }
-
-        return ! is_array($progress['current'])
-            || ($progress['current']['phase'] ?? null) !== 'retryable';
-    }
-
     private function idempotencyKey(string $operationId, int $index, string $groupKey): string
     {
         return hash('sha256', $operationId.'|'.$index.'|'.$groupKey);
@@ -2609,18 +2261,12 @@ class PublishVideoAction
 
     private function hasExistingPostId(mixed $postId): bool
     {
-        if (is_int($postId) || is_float($postId)) {
-            return $postId > 0;
-        }
-
-        return is_string($postId) && trim($postId) !== '';
+        return PublishState::hasExistingPostId($postId);
     }
 
     private function hasNumericPostId(mixed $postId): bool
     {
-        return is_int($postId)
-            ? $postId > 0
-            : is_string($postId) && ctype_digit($postId) && (int) $postId > 0;
+        return PublishState::hasNumericPostId($postId);
     }
 
     /**
