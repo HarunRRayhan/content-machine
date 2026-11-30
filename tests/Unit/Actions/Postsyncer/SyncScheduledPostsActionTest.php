@@ -9,6 +9,7 @@ use App\Models\Workspace;
 use App\Support\Postsyncer\PostsyncerConfig;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
 use Tests\TestCase;
 
 class SyncScheduledPostsActionTest extends TestCase
@@ -270,6 +271,38 @@ class SyncScheduledPostsActionTest extends TestCase
         Http::assertSentCount($budget * 3);
         // Least recently checked first: three runs reached every one of the 35 groups.
         $this->assertCount($budget + 15, array_unique($asked()));
+    }
+
+    /**
+     * PUB-03: adding the in-client sync bucket must not change the sync
+     * Action's contract. It still derives a zero-wait client, stops at its
+     * 20-request cap, and never sleeps in the worker.
+     */
+    public function test_sync_action_derives_zero_wait_client_unchanged(): void
+    {
+        Sleep::fake();
+        $workspace = Workspace::factory()->create(['settings' => []]);
+        $this->configureWorkspace($workspace);
+
+        $budget = SyncScheduledPostsAction::MAX_REQUESTS_PER_RUN;
+        Post::factory()->for($workspace)->create([
+            'status' => 'scheduled',
+            'postsyncer' => ['groups' => array_map(
+                fn (int $id): array => $this->group($id),
+                range(1, $budget + 5),
+            )],
+        ]);
+
+        Http::fake(['*' => Http::response(['status' => 'SCHEDULED'], 200)]);
+
+        $result = (new SyncScheduledPostsAction)->handle();
+
+        $this->assertSame($budget, $result['requests']);
+        $this->assertFalse($result['rate_limited']);
+        Http::assertSentCount($budget);
+        Sleep::assertSleptTimes(0);
+
+        Sleep::fake(false);
     }
 
     public function test_a_rate_limit_ends_the_run_without_marking_anything_failed(): void

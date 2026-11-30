@@ -142,6 +142,64 @@ class PostsyncerClientBucketTest extends TestCase
         $this->assertSame(1, PublishEvent::query()->where('stage', 'provider_http')->count());
     }
 
+    public function test_sync_burst_does_not_reduce_publish_allowance(): void
+    {
+        $workspace = Workspace::factory()->create();
+        $sync = $this->syncClient($workspace);
+        $publish = $this->publishClient($workspace);
+
+        for ($slot = 1; $slot <= PostsyncerClient::SYNC_BUCKET_LIMIT; $slot++) {
+            $this->assertTrue($sync->reserveBucketSlot(), "sync slot {$slot} must be available");
+        }
+        $this->assertFalse($sync->reserveBucketSlot(), 'sync bucket must be exhausted at 24');
+
+        // The publish reserve was never touched by the sync burst.
+        for ($slot = 1; $slot <= PostsyncerClient::PUBLISH_BUCKET_LIMIT; $slot++) {
+            $this->assertTrue($publish->reserveBucketSlot(), "publish slot {$slot} must still be available");
+        }
+        $this->assertFalse($publish->reserveBucketSlot());
+
+        $this->assertTrue(Cache::has('postsyncer:sync'));
+        $this->assertTrue(Cache::has('postsyncer:publish'));
+        $this->assertSame(
+            PostsyncerClient::SYNC_BUCKET_LIMIT,
+            Cache::get('postsyncer:sync')['count'],
+        );
+        $this->assertSame(
+            PostsyncerClient::PUBLISH_BUCKET_LIMIT,
+            Cache::get('postsyncer:publish')['count'],
+        );
+    }
+
+    public function test_publish_reservation_succeeds_while_sync_is_exhausted(): void
+    {
+        $workspace = Workspace::factory()->create();
+        $sync = $this->syncClient($workspace);
+        $publish = $this->publishClient($workspace);
+
+        for ($slot = 0; $slot < PostsyncerClient::SYNC_BUCKET_LIMIT; $slot++) {
+            $sync->reserveBucketSlot();
+        }
+
+        $this->assertFalse($sync->reserveBucketSlot());
+        $this->assertTrue($publish->reserveBucketSlot());
+        Sleep::assertSleptTimes(0);
+    }
+
+    public function test_bucket_counters_reset_on_window_rollover(): void
+    {
+        $sync = $this->syncClient(Workspace::factory()->create());
+
+        for ($slot = 0; $slot < PostsyncerClient::SYNC_BUCKET_LIMIT; $slot++) {
+            $this->assertTrue($sync->reserveBucketSlot());
+        }
+        $this->assertFalse($sync->reserveBucketSlot());
+
+        Carbon::setTestNow(Carbon::parse(self::FROZEN_NOW, 'UTC')->addSeconds(61));
+
+        $this->assertTrue($sync->reserveBucketSlot(), 'a new fixed window starts with a fresh allowance');
+    }
+
     public function test_bucket_keys_are_global_and_contain_no_workspace_or_credential(): void
     {
         $workspace = Workspace::factory()->create();
