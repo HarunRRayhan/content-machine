@@ -12,6 +12,7 @@ use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\PostPublishPlanner;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
+use App\Support\Postsyncer\PublishState;
 use App\Support\Postsyncer\VideoPublishPlanner;
 use App\Support\Socialreins\PostGroupPayloadBuilder;
 use App\Support\Socialreins\SocialreinsClientFactory;
@@ -101,7 +102,7 @@ class PublishToSocialreinsAction
                     $this->recordCheckpointEvent($subject, $row, $confirmed, $jobId);
                 }
             } else {
-                $fresh = $this->createRows($subject, $rows, $options);
+                $fresh = $this->createRows($subject, $rows, $options, $jobId);
                 $retried = $this->retryFailedGroups($rows);
 
                 if ($fresh === [] && $retried === 0) {
@@ -307,7 +308,7 @@ class PublishToSocialreinsAction
      * @param  array<string, mixed>  $options
      * @return list<SocialreinsGroup>
      */
-    private function createRows(Post|Video $subject, array $rows, array $options): array
+    private function createRows(Post|Video $subject, array $rows, array $options, ?string $jobId = null): array
     {
         $workspace = $subject->workspace;
         $config = SocialreinsConfig::fromWorkspace($workspace);
@@ -358,7 +359,7 @@ class PublishToSocialreinsAction
 
         $kind = $video ? 'video' : 'post';
 
-        return DB::transaction(function () use ($subject, $payloads, $kind): array {
+        return DB::transaction(function () use ($subject, $payloads, $kind, $jobId): array {
             $subject::query()->whereKey($subject->getKey())->lockForUpdate()->first();
             $created = [];
 
@@ -379,6 +380,42 @@ class PublishToSocialreinsAction
                     'state' => SocialreinsGroup::PENDING,
                     'request' => $json,
                 ]);
+
+                // D-03: an in-flight checkpoint row for the SocialReins side as
+                // well. socialreins_groups stays the settled-state authority;
+                // this row is keyed by slot + sequence, never by the provider's
+                // idempotency key. The JSON mirror is untouched for legacy
+                // readers (D-02).
+                $slot = array_search($language, array_keys($payloads), true);
+                $slot = is_int($slot) ? $slot : 0;
+                $persisted = $subject->publish_progress;
+                $runToken = is_array($persisted)
+                    && is_string($persisted['run_token'] ?? null)
+                    && trim($persisted['run_token']) !== ''
+                        ? $persisted['run_token']
+                        : ($jobId ?? 'socialreins:'.$subject->getKey());
+
+                PublishState::saveGroupCheckpoint(
+                    $subject,
+                    $slot,
+                    $sequence,
+                    'socialreins',
+                    [
+                        'version' => 1,
+                        'operation_id' => $this->eventOperationId($subject->publish_progress),
+                        'plan_hash' => hash('sha256', $json),
+                        'state' => 'running',
+                        'planned_groups' => [],
+                        'completed_groups' => [],
+                        'current' => [
+                            'index' => $slot,
+                            'group_key' => $language,
+                            'phase' => 'creating',
+                            'media_urls' => [],
+                        ],
+                    ],
+                    $runToken,
+                );
             }
 
             return $created;

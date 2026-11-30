@@ -2,15 +2,25 @@
 
 namespace Tests\Unit\Support\Postsyncer;
 
+use App\Actions\Socialreins\PublishToSocialreinsAction;
+use App\Actions\Socialreins\ReconcileSocialreinsGroupsAction;
+use App\Actions\Socialreins\ResolveSocialreinsGroupAction;
+use App\Actions\Socialreins\SettleSocialreinsSubjectAction;
+use App\Contracts\SocialreinsClientContract;
 use App\Models\Post;
+use App\Models\SocialreinsGroup;
+use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishState;
+use App\Support\Socialreins\SocialreinsConfig;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Mockery;
 use Tests\Concerns\FakesPublishChannel;
 use Tests\TestCase;
 
@@ -78,6 +88,95 @@ class PublishStateTableTest extends TestCase
         $this->assertEqualsCanonicalizing($progress, $fresh->publish_progress);
         // The checkpoint write itself must never flip the publish outcome.
         $this->assertSame('running', $fresh->publish_state);
+    }
+
+    public function test_socialreins_group_creates_checkpoint_row(): void
+    {
+        Http::fake();
+
+        $workspace = $this->socialreinsWorkspace();
+        $post = $this->socialreinsPost($workspace);
+        $before = $post->publish_progress;
+
+        $derived = Mockery::mock(SocialreinsClientContract::class);
+        $derived->shouldReceive('createGroup')
+            ->once()
+            ->andReturn([
+                'group_id' => 'aaaaaaaa-0000-4000-8000-000000000001',
+                'posts' => [[
+                    'id' => 'bbbbbbbb-0000-4000-8000-000000000000',
+                    'platform' => 'facebook',
+                    'status' => 'scheduled',
+                    'error' => null,
+                    'targets' => [],
+                ]],
+                'expected_targets' => 1,
+                'skipped' => [],
+            ]);
+
+        $injected = Mockery::mock(SocialreinsClientContract::class);
+        $injected->shouldReceive('forLanguage')
+            ->once()
+            ->andReturn($derived);
+
+        $resolve = Mockery::mock(ResolveSocialreinsGroupAction::class);
+        $resolve->shouldReceive('markCreated')->once();
+
+        $settle = Mockery::mock(SettleSocialreinsSubjectAction::class);
+        $settle->shouldReceive('handle')->once();
+
+        $action = new PublishToSocialreinsAction(
+            settle: $settle,
+            reconcile: Mockery::mock(ReconcileSocialreinsGroupsAction::class),
+            resolve: $resolve,
+            socialreinsClient: $injected,
+        );
+
+        $action->handle($post, [], 'job-sr-checkpoint');
+
+        // The settled SocialReins store is still written by the existing path.
+        $this->assertCount(1, SocialreinsGroup::query()->get());
+
+        $rows = DB::table('publish_groups')
+            ->where('workspace_id', $workspace->id)
+            ->get();
+        $this->assertCount(1, $rows);
+        $row = $rows->first();
+        $this->assertSame('socialreins', $row->provider);
+        $this->assertSame('post', $row->subject_type);
+        $this->assertSame((int) $post->getKey(), (int) $row->subject_id);
+        $this->assertSame('job-sr-checkpoint', $row->run_token);
+
+        // The JSON mirror stays valid for the legacy readers (D-02).
+        $this->assertEqualsCanonicalizing($before, $post->fresh()->publish_progress);
+    }
+
+    public function test_video_group_creates_checkpoint_row(): void
+    {
+        $video = Video::factory()->for($this->workspace)->create([
+            'publish_state' => 'running',
+            'publish_progress' => $this->progress('op-video-table', 'tok-video-table'),
+        ]);
+        $progress = $video->publish_progress;
+
+        $this->assertTrue($this->state->saveProgressForRun(
+            $video, $progress, 'tok-video-table', 'ignored-lease', 0, 1, 'postsyncer', 'row-lease-token',
+        ));
+
+        $row = DB::table('publish_groups')
+            ->where('workspace_id', $this->workspace->id)
+            ->where('subject_type', 'video')
+            ->where('subject_id', $video->getKey())
+            ->sole();
+        $this->assertSame('postsyncer', $row->provider);
+        $this->assertSame('row-lease-token', $row->lease_token);
+        $this->assertSame(PublishState::groupPayloadHash($progress), $row->payload_hash);
+
+        $fresh = $video->fresh();
+        // Video has no lease columns; the row token lives only in publish_groups.
+        $this->assertArrayNotHasKey('publish_lease_id', $fresh->getAttributes());
+        $this->assertArrayNotHasKey('publish_claimed_at', $fresh->getAttributes());
+        $this->assertEqualsCanonicalizing($progress, $fresh->publish_progress);
     }
 
     public function test_fail_closed_missing_group_row_does_not_change_publish_state(): void
@@ -218,6 +317,37 @@ class PublishStateTableTest extends TestCase
             'current' => null,
             'state' => 'running',
         ];
+    }
+
+    private function socialreinsWorkspace(): Workspace
+    {
+        $workspace = Workspace::factory()->create();
+        PostsyncerConfig::write($workspace, ['post_types' => [
+            'platforms' => [
+                'facebook' => ['text' => 'on', 'photo' => 'on'],
+            ],
+        ]]);
+        SocialreinsConfig::write($workspace, [
+            'publish_driver' => 'socialreins',
+            'base_url' => 'https://brain.test/v1',
+            'webhook_secret' => 'whsec_test',
+            'default_language' => 'english',
+            'languages' => [
+                'english' => ['set_id' => '11111111-1111-4111-8111-111111111111', 'token' => 'sr_set_live_english'],
+            ],
+        ]);
+
+        return $workspace->fresh();
+    }
+
+    private function socialreinsPost(Workspace $workspace): Post
+    {
+        return Post::factory()->for($workspace)->create([
+            'publish_state' => 'queued',
+            'language' => 'en',
+            'platforms' => ['facebook'],
+            'captions' => ['English' => ['facebook' => ['caption' => 'Checkpoint caption']]],
+        ]);
     }
 
     private function postWithPlannedGroup(string $operationId, string $runToken): Post
