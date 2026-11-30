@@ -2,6 +2,7 @@
 
 namespace App\Actions\Socialreins;
 
+use App\Contracts\SocialreinsClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Models\Post;
 use App\Models\SocialreinsGroup;
@@ -13,7 +14,7 @@ use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
 use App\Support\Postsyncer\VideoPublishPlanner;
 use App\Support\Socialreins\PostGroupPayloadBuilder;
-use App\Support\Socialreins\SocialreinsClient;
+use App\Support\Socialreins\SocialreinsClientFactory;
 use App\Support\Socialreins\SocialreinsConfig;
 use App\Support\Socialreins\SocialreinsException;
 use App\Support\Socialreins\SocialreinsResults;
@@ -48,6 +49,11 @@ class PublishToSocialreinsAction
         // construction sites (jobs resolve via the container) working
         // unchanged — instrumentation must not change call sites.
         private readonly PublishEventRecorder $recorder = new PublishEventRecorder,
+        // ARCH-03 provider seam. The stateless factory default keeps container
+        // and existing construction sites working; per-language clients are
+        // derived through forLanguage with the exact language, recorder and
+        // workspace id — no CurrentWorkspace lookup on a queue worker.
+        private readonly SocialreinsClientContract $socialreinsClient = new SocialreinsClientFactory,
     ) {}
 
     /** @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool, telegram_request_id?: int}  $options */
@@ -451,7 +457,7 @@ class PublishToSocialreinsAction
 
     private function retryGroup(SocialreinsGroup $row): void
     {
-        $client = new SocialreinsClient(
+        $client = $this->socialreinsClient->forLanguage(
             SocialreinsConfig::fromWorkspace($row->workspace),
             $row->language,
             // Provider HTTP outcomes of the run's group retry become events.
@@ -536,7 +542,7 @@ class PublishToSocialreinsAction
      */
     private function send(SocialreinsGroup $row): bool
     {
-        $client = new SocialreinsClient(
+        $client = $this->socialreinsClient->forLanguage(
             SocialreinsConfig::fromWorkspace($row->workspace),
             $row->language,
             // Provider HTTP outcomes of the run's group send become events.

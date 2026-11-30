@@ -55,12 +55,25 @@ interface PostsyncerClientContract
     public function createPost(array $body, ?string $idempotencyKey = null): array;
 
     /**
+     * A post's plain status resource, used by the scheduled-post status sync.
+     *
+     * @return array<string, mixed>
+     */
+    public function getPost(int|string $id): array;
+
+    /**
      * A post with its per-platform account ids, needed to verify a create or
      * reconcile an uncertain one (PostSyncer's post resource omits them).
      *
      * @return array<string, mixed>
      */
     public function getPostWithAccountDetails(int|string $id): array;
+
+    /**
+     * Remaining requests in the provider's current window, when it reports one.
+     * The status sync uses this to back off without consuming the publish budget.
+     */
+    public function rateLimitRemaining(): ?int;
 
     /**
      * The mapped accounts of one PostSyncer workspace.

@@ -2,9 +2,11 @@
 
 namespace App\Actions\Postsyncer;
 
+use App\Contracts\PostsyncerClientContract;
 use App\Models\Post;
 use App\Models\Video;
 use App\Support\Postsyncer\PostsyncerClient;
+use App\Support\Postsyncer\PostsyncerClientFactory;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Socialreins\SocialreinsConfig;
@@ -48,6 +50,13 @@ class SyncScheduledPostsAction
 
     private const DAILY_CHECK_HOURS = 24;
 
+    public function __construct(
+        // ARCH-03: stateless factory default keeps both `new SyncScheduledPostsAction`
+        // in tests and container resolution on the scheduler worker working
+        // without a request-scoped CurrentWorkspace.
+        private readonly PostsyncerClientContract $postsyncerClient = new PostsyncerClientFactory,
+    ) {}
+
     /**
      * @return array{posts: int, videos: int, requests: int, rate_limited: bool}
      */
@@ -70,8 +79,11 @@ class SyncScheduledPostsAction
 
         foreach ($this->checksForThisRun($askable) as $check) {
             $record = $check['record'];
-            $client = $clients[$record->workspace_id] ??= new PostsyncerClient(
+            // Keep the cache-by-workspace-id shape: one derived client per
+            // workspace, with zero wait (status sync never sleeps on 429s).
+            $client = $clients[$record->workspace_id] ??= $this->postsyncerClient->forConfig(
                 PostsyncerConfig::fromWorkspace($record->workspace),
+                0,
             );
             $live = null;
 
