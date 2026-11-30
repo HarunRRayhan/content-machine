@@ -3,6 +3,7 @@
 namespace App\Actions\Postsyncer;
 
 use App\Actions\Socialreins\ContinueSplitOnSocialreinsAction;
+use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Data\Postsyncer\RepairPostAccountMappingData;
 use App\Jobs\PublishPostJob;
@@ -14,6 +15,7 @@ use App\Support\Postsyncer\LegacyPublishProgress;
 use App\Support\Postsyncer\MapPostsyncerAccounts;
 use App\Support\Postsyncer\PostPublishPlanner;
 use App\Support\Postsyncer\PostsyncerClient;
+use App\Support\Postsyncer\PostsyncerClientFactory;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
@@ -35,6 +37,10 @@ class PublishPostAction
         // construct `new PublishPostAction(new PostPublishPlanner(...))`)
         // working unchanged — instrumentation must not change call sites.
         private readonly PublishEventRecorder $recorder = new PublishEventRecorder,
+        // ARCH-03 provider seam. The stateless factory default keeps direct
+        // `new PublishPostAction(new PostPublishPlanner(...))` call sites
+        // working unchanged; tests can inject a PostsyncerClientContract fake.
+        private readonly PostsyncerClientContract $postsyncerClient = new PostsyncerClientFactory,
     ) {}
 
     /**
@@ -118,9 +124,12 @@ class PublishPostAction
             if (! $config->publishEnabled()) {
                 throw new PostsyncerException('PostSyncer publishing is disabled in Settings.');
             }
-            $client = new PostsyncerClient(
+            // ARCH-03: derive the publish client through the injected seam.
+            // Config comes from the publishable's workspace, never CurrentWorkspace,
+            // so this resolves safely on a queue worker.
+            $client = $this->postsyncerClient->forConfig(
                 $config,
-                rateLimitWaitSeconds: PostsyncerClient::PUBLISH_RATE_LIMIT_WAIT_SECONDS,
+                PostsyncerClient::PUBLISH_RATE_LIMIT_WAIT_SECONDS,
                 // Provider HTTP outcomes of the publish run become events.
                 recorder: $this->recorder,
                 workspaceId: $post->workspace_id,
@@ -561,7 +570,7 @@ class PublishPostAction
             );
         }
 
-        $client = new PostsyncerClient($config, recorder: $this->recorder, workspaceId: $post->workspace_id);
+        $client = $this->postsyncerClient->forConfig($config, 0, recorder: $this->recorder, workspaceId: $post->workspace_id);
         $remote = $this->normalizePostResponse($client->getPostWithAccountDetails($postsyncerPostId));
         $remoteStatus = strtoupper((string) ($remote['status'] ?? ''));
         $failedPlatforms = $this->failedPlatforms($remote);
@@ -768,7 +777,7 @@ class PublishPostAction
             );
         }
 
-        $client = new PostsyncerClient($config, recorder: $this->recorder, workspaceId: $post->workspace_id);
+        $client = $this->postsyncerClient->forConfig($config, 0, recorder: $this->recorder, workspaceId: $post->workspace_id);
         $remote = $this->normalizePostResponse(
             $client->getPostWithAccountDetails($postsyncerPostId),
         );
@@ -1383,7 +1392,7 @@ class PublishPostAction
             $this->assertSameGroupExceptSchedule($oldGroup, $newGroup);
         }
 
-        $client = new PostsyncerClient($config, recorder: $this->recorder, workspaceId: $post->workspace_id);
+        $client = $this->postsyncerClient->forConfig($config, 0, recorder: $this->recorder, workspaceId: $post->workspace_id);
         $rebasedCompleted = [];
         foreach ($completedGroups as $completed) {
             $index = $completed['index'] ?? null;
@@ -1548,7 +1557,7 @@ class PublishPostAction
         }
 
         $targetAccount = $this->findRepairAccount(
-            new PostsyncerClient($config, recorder: $this->recorder, workspaceId: $post->workspace_id),
+            $this->postsyncerClient->forConfig($config, 0, recorder: $this->recorder, workspaceId: $post->workspace_id),
             $postsyncerWorkspaceId,
             $mapping,
         );
@@ -1803,7 +1812,7 @@ class PublishPostAction
      * @return array<string, mixed>
      */
     private function findRepairAccount(
-        PostsyncerClient $client,
+        PostsyncerClientContract $client,
         string $postsyncerWorkspaceId,
         RepairPostAccountMappingData $mapping,
     ): array {
@@ -1893,7 +1902,7 @@ class PublishPostAction
         }
 
         $completedGroups = $this->completedGroups($progress);
-        $client = new PostsyncerClient($config, recorder: $this->recorder, workspaceId: $post->workspace_id);
+        $client = $this->postsyncerClient->forConfig($config, 0, recorder: $this->recorder, workspaceId: $post->workspace_id);
 
         foreach ($storedGroups as $planned) {
             $index = $planned['index'];
@@ -2083,7 +2092,7 @@ class PublishPostAction
      * @return array<string, mixed>
      */
     private function verifyCreatedPost(
-        PostsyncerClient $client,
+        PostsyncerClientContract $client,
         array $created,
         PostsyncerConfig $config,
         PublishGroup $group,
@@ -2508,7 +2517,7 @@ class PublishPostAction
      * @return list<array<string, mixed>>
      */
     private function verifySupplementalGroups(
-        PostsyncerClient $client,
+        PostsyncerClientContract $client,
         PostsyncerConfig $config,
         PublishGroup $primaryGroup,
         array $failedPlatforms,

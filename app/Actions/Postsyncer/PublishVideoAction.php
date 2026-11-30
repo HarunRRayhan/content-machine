@@ -3,12 +3,14 @@
 namespace App\Actions\Postsyncer;
 
 use App\Actions\Socialreins\ContinueSplitOnSocialreinsAction;
+use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\LegacyPublishProgress;
 use App\Support\Postsyncer\PostsyncerClient;
+use App\Support\Postsyncer\PostsyncerClientFactory;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
@@ -29,6 +31,10 @@ class PublishVideoAction
         // construct `new PublishVideoAction(new VideoPublishPlanner(...))`)
         // working unchanged — instrumentation must not change call sites.
         private readonly PublishEventRecorder $recorder = new PublishEventRecorder,
+        // ARCH-03 provider seam. A stateless factory default keeps direct
+        // `new PublishVideoAction(new VideoPublishPlanner(...))` call sites
+        // working unchanged; config is derived from the video's workspace.
+        private readonly PostsyncerClientContract $postsyncerClient = new PostsyncerClientFactory,
     ) {}
 
     /**
@@ -89,9 +95,12 @@ class PublishVideoAction
             if (! $config->publishEnabled() || ! $config->videoPublishEnabled()) {
                 throw new PostsyncerException(PostsyncerConfig::VIDEO_PUBLISH_DISABLED_MESSAGE);
             }
-            $client = new PostsyncerClient(
+            // ARCH-03: derive the publish client through the injected seam.
+            // Config comes from the publishable's workspace, never CurrentWorkspace,
+            // so this resolves safely on a queue worker.
+            $client = $this->postsyncerClient->forConfig(
                 $config,
-                rateLimitWaitSeconds: PostsyncerClient::PUBLISH_RATE_LIMIT_WAIT_SECONDS,
+                PostsyncerClient::PUBLISH_RATE_LIMIT_WAIT_SECONDS,
                 // Provider HTTP outcomes of the publish run become events.
                 recorder: $this->recorder,
                 workspaceId: $video->workspace_id,
@@ -448,7 +457,7 @@ class PublishVideoAction
             );
         }
 
-        $client = new PostsyncerClient($config, recorder: $this->recorder, workspaceId: $video->workspace_id);
+        $client = $this->postsyncerClient->forConfig($config, 0, recorder: $this->recorder, workspaceId: $video->workspace_id);
         $remote = $this->normalizePostResponse($client->getPostWithAccountDetails($postsyncerPostId));
         $this->assertReconciledPost(
             $remote,
@@ -885,7 +894,7 @@ class PublishVideoAction
         }
 
         $completedGroups = $this->completedGroups($progress);
-        $client = new PostsyncerClient($config, recorder: $this->recorder, workspaceId: $video->workspace_id);
+        $client = $this->postsyncerClient->forConfig($config, 0, recorder: $this->recorder, workspaceId: $video->workspace_id);
 
         foreach ($storedGroups as $planned) {
             $index = $planned['index'];
@@ -1147,7 +1156,7 @@ class PublishVideoAction
      * @return array<string, mixed>
      */
     private function verifyCreatedPost(
-        PostsyncerClient $client,
+        PostsyncerClientContract $client,
         array $created,
         PostsyncerConfig $config,
         PublishGroup $group,
