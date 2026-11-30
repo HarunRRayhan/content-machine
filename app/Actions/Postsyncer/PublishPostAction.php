@@ -19,6 +19,7 @@ use App\Support\Postsyncer\PostsyncerClientFactory;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
+use App\Support\Postsyncer\PublishState;
 use App\Support\Socialreins\SocialreinsConfig;
 use App\Support\Telegram\TelegramPublishRequests;
 use Carbon\CarbonImmutable;
@@ -83,9 +84,17 @@ class PublishPostAction
             ? $progress['run_token']
             : (string) Str::uuid();
 
-        // A duplicate delivery after finalization must not create another
-        // PostSyncer post.
-        if ($post->publish_state === 'succeeded' && $this->hasExistingPublicGroup($post)) {
+        // D-03: the duplicate-delivery guard lives once in PublishState and is
+        // called by both orchestrators. Config/workspace here are only the
+        // guard's construction context — the authoritative state is rebuilt
+        // from the claimed post below.
+        $guardWorkspace = $post->workspace ?? new Workspace;
+        $state = new PublishState(
+            PostsyncerConfig::fromWorkspace($guardWorkspace),
+            $guardWorkspace,
+            $this->recorder,
+        );
+        if ($state->alreadySucceeded($post)) {
             return;
         }
 
@@ -121,6 +130,9 @@ class PublishPostAction
             $post->loadMissing('workspace');
             $this->assertFirstPublish($post, $options);
             $config = PostsyncerConfig::fromWorkspace($post->workspace);
+            // D-04: rebuild the shared state from the claimed post's workspace
+            // so its injected config always matches the current run.
+            $state = new PublishState($config, $post->workspace, $this->recorder);
             if (! $config->publishEnabled()) {
                 throw new PostsyncerException('PostSyncer publishing is disabled in Settings.');
             }
@@ -195,12 +207,12 @@ class PublishPostAction
                             'media_ids' => [],
                             'media_urls' => $group->mediaUrls,
                         ];
-                        if (! $this->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+                        if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
                             return;
                         }
                         // D-07: recorded after the checkpoint transaction
                         // committed — never inside it (D-04 checkpoint).
-                        $this->recordCheckpointEvent(
+                        $state->recordCheckpointEvent(
                             $post,
                             $groupKey,
                             count($completedGroups),
@@ -230,10 +242,10 @@ class PublishPostAction
 
                             $progress['current']['phase'] = 'creating';
                             $progress['current']['media_ids'] = $mediaIds;
-                            if (! $this->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+                            if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
                                 return;
                             }
-                            $this->recordCheckpointEvent(
+                            $state->recordCheckpointEvent(
                                 $post,
                                 $groupKey,
                                 count($completedGroups),
@@ -263,10 +275,10 @@ class PublishPostAction
                         'media_urls' => $group->mediaUrls,
                         'expected_payload' => $body,
                     ];
-                    if (! $this->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+                    if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
                         return;
                     }
-                    $this->recordCheckpointEvent(
+                    $state->recordCheckpointEvent(
                         $post,
                         $groupKey,
                         count($completedGroups),
@@ -311,10 +323,10 @@ class PublishPostAction
                     // the worker may be restarted before the whole plan finishes.
                     $progress['completed_groups'] = $completedGroups;
                     $progress['current'] = null;
-                    if (! $this->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+                    if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
                         return;
                     }
-                    $this->recordCheckpointEvent(
+                    $state->recordCheckpointEvent(
                         $post,
                         $groupKey,
                         count($completedGroups),
@@ -481,42 +493,6 @@ class PublishPostAction
             jobId: $jobId,
             operationId: $operationId,
             runToken: $runToken,
-        ));
-    }
-
-    /**
-     * Checkpoint-stage event for one committed progress checkpoint (D-04).
-     * Must be called only AFTER the checkpoint's DB::transaction returned —
-     * never inside it (D-07). Payload carries the group key, completed
-     * count, and the persisted phase: ids, counts, and statuses only.
-     *
-     * @param  array<string, mixed>  $progress
-     */
-    private function recordCheckpointEvent(
-        Post $post,
-        string $groupKey,
-        int $completedCount,
-        array $progress,
-        ?string $jobId,
-        ?string $operationId,
-        string $runToken,
-    ): void {
-        $this->recorder->record(PublishEventData::checkpoint(
-            workspaceId: $post->workspace_id,
-            publishableType: $post::class,
-            publishableId: (int) $post->getKey(),
-            groupKey: $groupKey,
-            jobId: $jobId,
-            operationId: $operationId,
-            runToken: $runToken,
-            provider: 'postsyncer',
-            payload: [
-                'group' => $groupKey,
-                'completed' => $completedCount,
-                'phase' => is_array($progress['current'] ?? null)
-                    ? ($progress['current']['phase'] ?? null)
-                    : 'completed',
-            ],
         ));
     }
 
