@@ -3,7 +3,9 @@
 namespace App\Providers;
 
 use App\Contracts\PexelsProvider;
+use App\Contracts\PostsyncerClientContract;
 use App\Contracts\PublishErrorContext;
+use App\Contracts\SocialreinsClientContract;
 use App\Support\AiProviders\AiCompletionClientContract;
 use App\Support\AiProviders\AiProviderVerifierContract;
 use App\Support\AiProviders\AiTranscriptionClientContract;
@@ -18,6 +20,8 @@ use App\Support\LinkResolution\ProcessLinkResolver;
 use App\Support\Observability\SentryPublishErrorContext;
 use App\Support\Pexels\HttpPexelsProvider;
 use App\Support\Pexels\PexelsConfig;
+use App\Support\Postsyncer\PostsyncerClientFactory;
+use App\Support\Socialreins\SocialreinsClientFactory;
 use App\Support\Telegram\HttpTelegramClient;
 use App\Support\Telegram\TelegramClientContract;
 use Carbon\CarbonImmutable;
@@ -44,6 +48,10 @@ class AppServiceProvider extends ServiceProvider
         $this->app->bind(AiVisionCompletionClientContract::class, HttpAiCompletionClient::class);
         $this->app->bind(TelegramClientContract::class, HttpTelegramClient::class);
         $this->app->bind(PublishErrorContext::class, SentryPublishErrorContext::class);
+        // Stateless factories: unlike the Pexels binding below, these must never
+        // resolve CurrentWorkspace — publish jobs run on workers with no request.
+        $this->app->bind(PostsyncerClientContract::class, PostsyncerClientFactory::class);
+        $this->app->bind(SocialreinsClientContract::class, SocialreinsClientFactory::class);
         $this->app->bind(PexelsProvider::class, function ($app): PexelsProvider {
             $workspace = $app->make(CurrentWorkspace::class)->get();
             abort_if($workspace === null, 404, 'No current workspace.');

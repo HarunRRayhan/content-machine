@@ -5,10 +5,13 @@ namespace Tests\Unit\Support\Postsyncer;
 use App\Contracts\PostsyncerClientContract;
 use App\Contracts\SocialreinsClientContract;
 use App\Models\Workspace;
+use App\Support\CurrentWorkspace;
 use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\PostsyncerClient;
+use App\Support\Postsyncer\PostsyncerClientFactory;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Socialreins\SocialreinsClient;
+use App\Support\Socialreins\SocialreinsClientFactory;
 use App\Support\Socialreins\SocialreinsConfig;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use ReflectionProperty;
@@ -73,6 +76,40 @@ class ProviderClientContractTest extends TestCase
         // the base client's language or to a shared mutable instance.
         $this->assertSame('english', $this->privateValue($english, 'language'));
         $this->assertNotSame($bangla, $english);
+    }
+
+    public function test_both_client_contracts_resolve_on_a_worker_with_no_current_workspace(): void
+    {
+        // A queue worker has no request-scoped workspace. Forget any instance
+        // the harness may have resolved, then prove neither binding needs it.
+        $this->app->forgetInstance(CurrentWorkspace::class);
+        $this->assertNull($this->app->make(CurrentWorkspace::class)->get());
+
+        $postsyncer = $this->app->make(PostsyncerClientContract::class);
+        $socialreins = $this->app->make(SocialreinsClientContract::class);
+
+        $this->assertInstanceOf(PostsyncerClientFactory::class, $postsyncer);
+        $this->assertInstanceOf(SocialreinsClientFactory::class, $socialreins);
+        $this->assertInstanceOf(PostsyncerClientContract::class, $postsyncer);
+        $this->assertInstanceOf(SocialreinsClientContract::class, $socialreins);
+        $this->assertNull($this->app->make(CurrentWorkspace::class)->get());
+
+        // The resolved factories can still derive working clients entirely from
+        // the caller's arguments — no request singleton is consulted.
+        $workspace = Workspace::factory()->create();
+        $recorder = new PublishEventRecorder;
+        $this->assertInstanceOf(
+            PostsyncerClientContract::class,
+            $postsyncer->forConfig(PostsyncerConfig::fromWorkspace($workspace), 120, $recorder, $workspace->id),
+        );
+        $client = $socialreins->forLanguage(
+            SocialreinsConfig::fromWorkspace($workspace),
+            'bangla',
+            $recorder,
+            $workspace->id,
+        );
+        $this->assertInstanceOf(SocialreinsClientContract::class, $client);
+        $this->assertSame('bangla', $this->privateValue($client, 'language'));
     }
 
     private function privateValue(object $object, string $property): mixed
