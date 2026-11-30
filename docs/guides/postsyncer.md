@@ -26,6 +26,7 @@ queue starts to hurt.
 | `cm-web` scratchpad worker | same web container (`/init`; `SCRATCHPAD_QUEUE_WORKER=0` disables it) | s6-supervised default-connection `queue:work --queue=scratchpad` for Telegram photo/voice and voice transcription. |
 | `cm-web` PostSyncer worker | same web container (`/init`; follows `SCRATCHPAD_QUEUE_WORKER`) | s6-supervised `queue:work postsyncer --queue=postsyncer --timeout=900` for **post and video publishes**. |
 | `postsyncer:sync-scheduled` | every five minutes | Pulls PostSyncer status back onto scheduled records. |
+| `accounts:check-health` | every 30 minutes | Read-only. Reads PostSyncer `GET /accounts` (`needs_reconnect`, `has_expired`, `sign_in_ends_at` within 7 days) and SocialReins `GET /v1/connections` (`status` expiring or reconnect). One alert per account per incident: a dashboard notice on every page and a Telegram message through the outbox to each linked member. Closes itself when the account is healthy again; an unreadable provider leaves open alerts as they are. |
 
 `PublishPostJob` has a 900-second timeout and the dedicated `postsyncer` database
 queue connection has a 960-second visibility window. `PublishVideoJob` also has a

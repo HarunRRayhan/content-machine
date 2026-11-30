@@ -13,6 +13,11 @@ declare module '@inertiajs/core' {
             name: string;
             auth: Auth;
             sidebarOpen: boolean;
+            accountAlerts: {
+                id: number;
+                severity: 'reconnect' | 'expiring';
+                message: string;
+            }[];
             registrationEnabled: boolean;
             [key: string]: unknown;
         };
