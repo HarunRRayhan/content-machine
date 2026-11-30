@@ -46,3 +46,8 @@ Schedule::command('socialreins:reconcile')
 Schedule::command('postsyncer:dispatch-pending-publishes')
     ->everyMinute()
     ->withoutOverlapping(2);
+
+// Ahead of publish time: an account whose sign-in died is found here, not when a post to it fails.
+Schedule::command('accounts:check-health')
+    ->everyThirtyMinutes()
+    ->withoutOverlapping(25);

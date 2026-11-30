@@ -2,6 +2,8 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\AccountAlert;
+use App\Support\CurrentWorkspace;
 use Illuminate\Http\Request;
 use Inertia\Middleware;
 
@@ -48,6 +50,18 @@ class HandleInertiaRequests extends Middleware
             // until dismissed there — but a full navigation loses it, which
             // is the point of showing-it-once.
             'newApiToken' => fn () => $request->session()->get('new_api_token'),
+            // Open account alerts (an account that needs reconnecting) for the current workspace.
+            'accountAlerts' => fn () => ($workspace = app(CurrentWorkspace::class)->get()) === null ? [] : AccountAlert::query()
+                ->where('workspace_id', $workspace->id)
+                ->open()
+                ->orderBy('first_seen_at')
+                ->get()
+                ->map(fn (AccountAlert $alert): array => [
+                    'id' => $alert->id,
+                    'severity' => $alert->severity,
+                    'message' => $alert->message(),
+                ])
+                ->all(),
             'sidebarOpen' => ! $request->hasCookie('sidebar_state') || $request->cookie('sidebar_state') === 'true',
         ];
     }

@@ -38,6 +38,20 @@ class SocialreinsClient
     }
 
     /**
+     * GET /connections: the set's connected accounts with their `status` (ok, expiring or
+     * reconnect). Read-only.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function connections(): array
+    {
+        return array_values(array_filter(
+            $this->decode($this->send(fn (PendingRequest $http) => $http->get($this->url('/connections')))),
+            'is_array',
+        ));
+    }
+
+    /**
      * GET /post-groups/{id}: the group's posts with their targets and `expected_targets`.
      *
      * @return array{group_id: string, posts: array<mixed>, expected_targets: int}
