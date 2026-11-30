@@ -9,6 +9,7 @@ use App\Support\Observability\PublishEventRecorder;
 use GuzzleHttp\Psr7\Uri;
 use GuzzleHttp\Psr7\UriResolver;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
 use Symfony\Component\Mime\MimeTypes;
@@ -30,6 +31,23 @@ class PostsyncerClient implements PostsyncerClientContract
     private const RATE_LIMIT_BACKOFF_SECONDS = [30, 60, 60];
 
     private const RATE_LIMIT_MAX_WAIT_SECONDS = 60;
+
+    /**
+     * PUB-03: two global, cache-backed buckets per provider, one for publishes
+     * and one for scheduled sync. Their 36/24 split adds up to PostSyncer's
+     * documented 60 requests per minute, and sync can never spend the reserved
+     * publish share (D-12/D-15). The counters live here, behind the existing
+     * contract, so no new limiter seam or Action change is needed (D-13).
+     */
+    private const BUCKET_WINDOW_SECONDS = 60;
+
+    public const PUBLISH_BUCKET_LIMIT = 36;
+
+    public const SYNC_BUCKET_LIMIT = 24;
+
+    private const PUBLISH_BUCKET_KEY = 'postsyncer:publish';
+
+    private const SYNC_BUCKET_KEY = 'postsyncer:sync';
 
     private ?int $rateLimitRemaining = null;
 
@@ -71,6 +89,64 @@ class PostsyncerClient implements PostsyncerClientContract
     public function rateLimitRemaining(): ?int
     {
         return $this->rateLimitRemaining;
+    }
+
+    /**
+     * Reserve one slot from this client's global provider bucket. The key is
+     * derived only from the provider and the existing job-class discriminator
+     * (rateLimitWaitSeconds: zero is sync, positive is publish) — never from a
+     * workspace, config object or language token (D-15, T-3-07). The cached
+     * counter is shared by every worker through the app's cache store, and a
+     * short lock makes the check-and-increment atomic (T-3-03).
+     */
+    public function reserveBucketSlot(): bool
+    {
+        $sync = $this->rateLimitWaitSeconds === 0;
+        $key = $sync ? self::SYNC_BUCKET_KEY : self::PUBLISH_BUCKET_KEY;
+        $limit = $sync ? self::SYNC_BUCKET_LIMIT : self::PUBLISH_BUCKET_LIMIT;
+        $window = $this->bucketWindow();
+
+        return (bool) Cache::lock($key.':lock', 5)->block(5, function () use ($key, $limit, $window): bool {
+            $state = Cache::get($key);
+
+            if (! is_array($state) || ($state['window'] ?? null) !== $window) {
+                // A new fixed window starts empty; a stale state rolls over.
+                $state = ['window' => $window, 'count' => 0];
+            }
+
+            if ($state['count'] >= $limit) {
+                return false;
+            }
+
+            $state['count']++;
+            Cache::put($key, $state, now()->addSeconds(self::BUCKET_WINDOW_SECONDS));
+
+            return true;
+        });
+    }
+
+    /** A provider Retry-After is a whole-second delay floored at one (D-14). */
+    public function retryDelaySecondsFor(?int $retryAfter): int
+    {
+        return max(1, (int) $retryAfter);
+    }
+
+    /** The fixed 60-second window this reservation belongs to, clock-safe for frozen tests. */
+    private function bucketWindow(): int
+    {
+        $timestamp = now()->getTimestamp();
+
+        return $timestamp - ($timestamp % self::BUCKET_WINDOW_SECONDS);
+    }
+
+    /** Seconds left in the current window, floored at one, for a local bucket wait. */
+    private function bucketRetryAfterSeconds(): int
+    {
+        $timestamp = now()->getTimestamp();
+
+        return $this->retryDelaySecondsFor(
+            self::BUCKET_WINDOW_SECONDS - ($timestamp % self::BUCKET_WINDOW_SECONDS),
+        );
     }
 
     /**
@@ -613,6 +689,23 @@ class PostsyncerClient implements PostsyncerClientContract
 
         if (! is_string($apiKey) || $apiKey === '') {
             throw new PostsyncerException('PostSyncer API key is not configured.');
+        }
+
+        // D-12/D-14: a spent bucket is a retryable wait signal, not a sleep.
+        // safeToRetry stays false so request() rethrows instead of entering its
+        // legacy in-worker backoff loop; the queue job re-releases with this
+        // exception's retryAfter. No request reached the provider, so nothing
+        // was stored and the wait is observable through the narrow event seam.
+        if (! $this->reserveBucketSlot()) {
+            $delay = $this->bucketRetryAfterSeconds();
+            $this->recordProviderHttp($path, 429, $delay);
+
+            throw new PostsyncerException(
+                'PostSyncer rate limit reached for this job class. Retry after '.$delay.' seconds.',
+                429,
+                retryable: true,
+                retryAfter: $delay,
+            );
         }
 
         // File uploads must go to the dedicated upload host, never the API host.
