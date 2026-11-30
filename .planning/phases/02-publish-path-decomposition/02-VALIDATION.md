@@ -1,9 +1,9 @@
 ---
 phase: "2"
 slug: "publish-path-decomposition"
-status: draft
-nyquist_compliant: false
-wave_0_complete: false
+status: validated
+nyquist_compliant: true
+wave_0_complete: true
 created: "2026-11-30"
 ---
 
@@ -38,21 +38,21 @@ created: "2026-11-30"
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| 2-01-01 | 01 | 1 | ARCH-01/04 | T-2-01 | Golden baseline pins post/video publish outcome before any extraction | unit (golden) | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPathGoldenTest.php` | ❌ W0 | ⬜ pending |
-| 2-01-02 | 01 | 1 | ARCH-04 | T-2-02 | Duplicate guard + named fail-closed hash tests on both paths | unit (named) | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php` | ❌ W0 | ⬜ pending |
-| 2-01-03 | 01 | 1 | ARCH-01 | — | Existing monolith suites green pre-extraction | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPostActionTest.php` | ✅ | ⬜ pending |
-| 2-02-01 | 02 | 2 | ARCH-03 | T-2-03 | Two narrow contracts; clients implement forConfig/forLanguage | unit | `./vendor/bin/pest tests/Unit/Support/Postsyncer/ProviderClientContractTest.php` | ❌ W0 | ⬜ pending |
-| 2-02-02 | 02 | 2 | ARCH-03 | T-2-03 | Stateless provider bindings resolve on queue workers, no CurrentWorkspace | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishVideoActionInstrumentationTest.php` | ✅ | ⬜ pending |
-| 2-03-01 | 03 | 3 | ARCH-03 | T-2-04 | Clients injected via contracts; interface fake drives handle(); direct new still works | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPostActionContractFakeTest.php` | ❌ W0 | ⬜ pending |
-| 2-03-02 | 03 | 3 | ARCH-03 | T-2-04 | Remaining publish sites use seams; both publish-path suite directories green | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/ tests/Unit/Actions/Socialreins/` | ✅ | ⬜ pending |
-| 2-04-01 | 04 | 4 | ARCH-02 | T-2-05 | One path-aware PublishState: post checkpoint, no video lease step | unit | `./vendor/bin/pest tests/Unit/Support/Postsyncer/PublishStateTest.php` | ❌ W0 | ⬜ pending |
-| 2-04-02 | 04 | 4 | ARCH-01/02 | T-2-06 | Video shares PublishState; recorder events emitted after transaction | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishVideoActionInstrumentationTest.php` | ✅ | ⬜ pending |
-| 2-04-03 | 04 | 4 | ARCH-01/04 | T-2-07 | Extraction PR green; hash check staged once in PublishState; named invariant + golden drift green at this PR | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPathGoldenTest.php tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php` | ✅ (W0 deps) | ⬜ pending |
-| 2-05-01 | 05 | 5 | ARCH-01/02/04 | T-2-08 / T-2-09 | PlanReconciler becomes SOLE final hash owner; post staged copy deleted; byte-identical hash | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPathGoldenTest.php tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php` | ✅ (W0 deps) | ⬜ pending |
-| 2-05-02 | 05 | 5 | ARCH-02/04 | T-2-08 | Every staged comparison removed from PublishState; video routes to PlanReconciler; invariant green at both PRs | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php tests/Unit/Actions/Postsyncer/PublishVideoActionTest.php` | ✅ (W0 deps) | ⬜ pending |
-| 2-05-03 | 05 | 5 | ARCH-01 | T-2-10 | Media resolution relocated; single-owner final gate; full suite green | unit | `./vendor/bin/pest tests/Unit/Support/Postsyncer/MediaResolutionTest.php` | ❌ W0 | ⬜ pending |
+| 2-01-01 | 01 | 1 | ARCH-01/04 | T-2-01 | Golden baseline pins post/video publish outcome before any extraction | unit (golden) | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPathGoldenTest.php` | ✅ | ✅ green |
+| 2-01-02 | 01 | 1 | ARCH-04 | T-2-02 | Duplicate guard + named fail-closed hash tests on both paths | unit (named) | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php` | ✅ | ✅ green |
+| 2-01-03 | 01 | 1 | ARCH-01 | — | Existing monolith suites green pre-extraction | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPostActionTest.php` | ✅ | ✅ green |
+| 2-02-01 | 02 | 2 | ARCH-03 | T-2-03 | Two narrow contracts; clients implement forConfig/forLanguage | unit | `./vendor/bin/pest tests/Unit/Support/Postsyncer/ProviderClientContractTest.php` | ✅ | ✅ green |
+| 2-02-02 | 02 | 2 | ARCH-03 | T-2-03 | Stateless provider bindings resolve on queue workers, no CurrentWorkspace | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishVideoActionInstrumentationTest.php` | ✅ | ✅ green |
+| 2-03-01 | 03 | 3 | ARCH-03 | T-2-04 | Clients injected via contracts; interface fake drives handle(); direct new still works | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPostActionContractFakeTest.php` | ✅ | ✅ green |
+| 2-03-02 | 03 | 3 | ARCH-03 | T-2-04 | Remaining publish sites use seams; both publish-path suite directories green | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/ tests/Unit/Actions/Socialreins/` | ✅ | ✅ green |
+| 2-04-01 | 04 | 4 | ARCH-02 | T-2-05 | One path-aware PublishState: post checkpoint, no video lease step | unit | `./vendor/bin/pest tests/Unit/Support/Postsyncer/PublishStateTest.php` | ✅ | ✅ green |
+| 2-04-02 | 04 | 4 | ARCH-01/02 | T-2-06 | Video shares PublishState; recorder events emitted after transaction | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishVideoActionInstrumentationTest.php` | ✅ | ✅ green |
+| 2-04-03 | 04 | 4 | ARCH-01/04 | T-2-07 | Extraction PR green; hash check staged once in PublishState; named invariant + golden drift green at this PR | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPathGoldenTest.php tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php` | ✅ (W0 deps) | ✅ green |
+| 2-05-01 | 05 | 5 | ARCH-01/02/04 | T-2-08 / T-2-09 | PlanReconciler becomes SOLE final hash owner; post staged copy deleted; byte-identical hash | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishPathGoldenTest.php tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php` | ✅ (W0 deps) | ✅ green |
+| 2-05-02 | 05 | 5 | ARCH-02/04 | T-2-08 | Every staged comparison removed from PublishState; video routes to PlanReconciler; invariant green at both PRs | unit | `./vendor/bin/pest tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php tests/Unit/Actions/Postsyncer/PublishVideoActionTest.php` | ✅ (W0 deps) | ✅ green |
+| 2-05-03 | 05 | 5 | ARCH-01 | T-2-10 | Media resolution relocated; single-owner final gate; full suite green | unit | `./vendor/bin/pest tests/Unit/Support/Postsyncer/MediaResolutionTest.php` | ✅ | ✅ green |
 
-*Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
+*Status legend: ✅ green · ❌ red · ⚠️ flaky · ⬜ pending*
 
 ### Single-owner invariant (fail-closed plan-hash check)
 
@@ -67,15 +67,15 @@ or dropped; see tasks 2-04-03, 2-05-01, 2-05-02 and threats T-2-07 / T-2-08.
 
 ## Wave 0 Requirements
 
-- [ ] `tests/Unit/Actions/Postsyncer/PublishPathGoldenTest.php` — characterization baseline for ARCH-01/04 (D-17, D-20)
-- [ ] `tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php` — named guard + fail-closed hash tests for ARCH-04 (D-18)
-- [ ] `tests/Unit/Support/Postsyncer/PublishStateTest.php` — shared state, post + video shapes for ARCH-02 (D-06)
-- [ ] `tests/Unit/Support/Postsyncer/ProviderClientContractTest.php` — contract/factory resolution proof for ARCH-03 (D-09/D-10/D-11)
-- [ ] `tests/Unit/Actions/Postsyncer/PublishPostActionContractFakeTest.php` — interface-faked client tests for ARCH-03 (D-19)
-- [ ] `tests/Unit/Actions/Socialreins/PublishToSocialreinsActionContractFakeTest.php` — per-language interface-fake tests for ARCH-03 (D-11/D-19)
-- [ ] `tests/Unit/Support/Postsyncer/MediaResolutionTest.php` — relocated media-resolution collaborator tests for ARCH-01 (D-13)
-- [ ] Pre-flight check that the dedicated PostgreSQL test DB is reachable (research assumption A4; `pg_isready`/`psql` not on PATH)
-- [ ] No framework install needed — Pest, Pint, PHPStan already in `vendor/`
+- [x] `tests/Unit/Actions/Postsyncer/PublishPathGoldenTest.php` — characterization baseline for ARCH-01/04 (D-17, D-20)
+- [x] `tests/Unit/Actions/Postsyncer/PublishInvariantsTest.php` — named guard + fail-closed hash tests for ARCH-04 (D-18)
+- [x] `tests/Unit/Support/Postsyncer/PublishStateTest.php` — shared state, post + video shapes for ARCH-02 (D-06)
+- [x] `tests/Unit/Support/Postsyncer/ProviderClientContractTest.php` — contract/factory resolution proof for ARCH-03 (D-09/D-10/D-11)
+- [x] `tests/Unit/Actions/Postsyncer/PublishPostActionContractFakeTest.php` — interface-faked client tests for ARCH-03 (D-19)
+- [x] `tests/Unit/Actions/Socialreins/PublishToSocialreinsActionContractFakeTest.php` — per-language interface-fake tests for ARCH-03 (D-11/D-19)
+- [x] `tests/Unit/Support/Postsyncer/MediaResolutionTest.php` — relocated media-resolution collaborator tests for ARCH-01 (D-13)
+- [x] Pre-flight check that the dedicated PostgreSQL test DB is reachable (research assumption A4; `pg_isready`/`psql` not on PATH)
+- [x] No framework install needed — Pest, Pint, PHPStan already in `vendor/`
 
 ---
 
@@ -89,11 +89,11 @@ or dropped; see tasks 2-04-03, 2-05-01, 2-05-02 and threats T-2-07 / T-2-08.
 
 ## Validation Sign-Off
 
-- [ ] All tasks have `<automated>` verify or Wave 0 dependencies
-- [ ] Sampling continuity: no 3 consecutive tasks without automated verify
-- [ ] Wave 0 covers all MISSING references
-- [ ] No watch-mode flags
-- [ ] Feedback latency < 120s
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] All tasks have `<automated>` verify or Wave 0 dependencies
+- [x] Sampling continuity: no 3 consecutive tasks without automated verify
+- [x] Wave 0 covers all MISSING references
+- [x] No watch-mode flags
+- [x] Feedback latency < 120s
+- [x] `nyquist_compliant: true` set in frontmatter
 
 **Approval:** pending 2026-11-30
