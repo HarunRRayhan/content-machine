@@ -8,6 +8,7 @@ use App\Data\Observability\PublishEventData;
 use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
+use App\Support\Postsyncer\MediaResolution;
 use App\Support\Postsyncer\PlanReconciler;
 use App\Support\Postsyncer\PostsyncerClient;
 use App\Support\Postsyncer\PostsyncerClientFactory;
@@ -145,7 +146,13 @@ class PublishVideoAction
 
             if (! $this->allPlannedGroupsCompleted($progress)) {
                 foreach ($groups as $index => $group) {
-                    if (! $this->assertPlanUnchanged($video, $options, $plan, $runToken)) {
+                    if (! (new PlanReconciler)->assertPlanUnchanged(
+                        $video,
+                        $plan,
+                        $runToken,
+                        null,
+                        fn (): array => $this->recomputePlan($video, $options),
+                    )) {
                         return;
                     }
                     $groupKey = $this->groupKey($config, $group);
@@ -683,8 +690,8 @@ class PublishVideoAction
         if (! $group instanceof PublishGroup
             || ($current['group_key'] ?? null) !== $this->groupKey($config, $group)
             || (is_array($current['media_urls'] ?? null)
-                && $this->canonicalMediaUrls($current['media_urls'])
-                    !== $this->canonicalMediaUrls($group->mediaUrls))) {
+                && MediaResolution::canonicalUrls($current['media_urls'])
+                    !== MediaResolution::canonicalUrls($group->mediaUrls))) {
             throw new PostsyncerException(
                 'The PostSyncer create checkpoint no longer matches this publish plan.'
             );
@@ -804,8 +811,8 @@ class PublishVideoAction
 
         if (! $group instanceof PublishGroup
             || ($current['group_key'] ?? null) !== $this->groupKey($config, $group)
-            || $this->canonicalMediaUrls($current['media_urls'])
-                !== $this->canonicalMediaUrls($group->mediaUrls)) {
+            || MediaResolution::canonicalUrls($current['media_urls'])
+                !== MediaResolution::canonicalUrls($group->mediaUrls)) {
             throw new PostsyncerException(
                 'The PostSyncer media-upload checkpoint no longer matches this publish plan.'
             );
@@ -1633,39 +1640,22 @@ class PublishVideoAction
     }
 
     /**
-     * A publish plan is a snapshot. Refuse to create another group if the
-     * video or its PostSyncer settings changed while this job ran.
+     * Recompute the plan from fresh subject state for the fail-closed drift
+     * check. Pure plan production only — the comparison itself belongs to
+     * PlanReconciler, the single final owner (T-2-08). Video has no lease step.
      *
      * @param  array<string, mixed>  $options
-     * @param  array{hash: string, groups: list<array{index: int, group_key: string}>, options: array<string, mixed>}  $plan
+     * @return array{hash: string, groups: list<array{index: int, group_key: string}>, options: array<string, mixed>}
      */
-    private function assertPlanUnchanged(
-        Video $video,
-        array $options,
-        array $plan,
-        string $runToken,
-    ): bool {
+    private function recomputePlan(Video $video, array $options): array
+    {
         $video->loadMissing('workspace');
         $config = PostsyncerConfig::fromWorkspace($video->workspace);
 
-        // PlanReconciler is the single final owner of the fail-closed hash
-        // check (T-2-08). This private entry point only forwards to it, keeping
-        // the verbatim video message and the no-lease-video behavior intact.
-        return (new PlanReconciler)->assertPlanUnchanged(
-            $video,
-            $plan,
-            $runToken,
-            null,
-            function () use ($video, $options): array {
-                $video->loadMissing('workspace');
-                $currentConfig = PostsyncerConfig::fromWorkspace($video->workspace);
-
-                return $this->planMetadata(
-                    $currentConfig,
-                    $this->planner->plan($video, $currentConfig, $options),
-                    $options,
-                );
-            },
+        return $this->planMetadata(
+            $config,
+            $this->planner->plan($video, $config, $options),
+            $options,
         );
     }
 
@@ -1863,7 +1853,7 @@ class PublishVideoAction
                 $mediaUrls,
                 static fn (mixed $url): bool => is_string($url),
             )) !== count($mediaUrls)
-            || $this->canonicalMediaUrls($mediaUrls) !== $this->canonicalMediaUrls($group->mediaUrls)
+            || MediaResolution::canonicalUrls($mediaUrls) !== MediaResolution::canonicalUrls($group->mediaUrls)
             || ! $this->legacyGroupKeyMatches($config, $group, (string) $current['group_key'])) {
             throw new PostsyncerException(
                 'This video has a legacy account-mapping checkpoint that cannot be repaired safely.'
@@ -1912,21 +1902,6 @@ class PublishVideoAction
         }
 
         return false;
-    }
-
-    /**
-     * @param  array<mixed>  $urls
-     * @return list<string>
-     */
-    private function canonicalMediaUrls(array $urls): array
-    {
-        $canonical = [];
-
-        foreach ($urls as $url) {
-            $canonical[] = $this->stableMediaUrl((string) $url);
-        }
-
-        return $canonical;
     }
 
     /**
@@ -2122,11 +2097,6 @@ class PublishVideoAction
         array $accountOverrides = [],
     ): string {
         return PlanReconciler::groupKey($config, $group, $accountOverrides);
-    }
-
-    private function stableMediaUrl(string $url): string
-    {
-        return PlanReconciler::stableMediaUrl($url);
     }
 
     /**

@@ -13,6 +13,7 @@ use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
 use App\Support\Postsyncer\LegacyPublishProgress;
 use App\Support\Postsyncer\MapPostsyncerAccounts;
+use App\Support\Postsyncer\MediaResolution;
 use App\Support\Postsyncer\PlanReconciler;
 use App\Support\Postsyncer\PostPublishPlanner;
 use App\Support\Postsyncer\PostsyncerClient;
@@ -177,7 +178,13 @@ class PublishPostAction
 
             if (! $this->allPlannedGroupsCompleted($progress)) {
                 foreach ($groups as $index => $group) {
-                    if (! $this->assertPlanUnchanged($post, $options, $plan, $runToken, $claimLeaseId)) {
+                    if (! (new PlanReconciler)->assertPlanUnchanged(
+                        $post,
+                        $plan,
+                        $runToken,
+                        $claimLeaseId,
+                        fn (): array => $this->recomputePlan($post, $options),
+                    )) {
                         return;
                     }
                     $groupKey = $this->groupKey($config, $group);
@@ -1061,8 +1068,8 @@ class PublishPostAction
 
         if (! $group instanceof PublishGroup
             || ($current['group_key'] ?? null) !== $this->groupKey($config, $group)
-            || $this->canonicalMediaUrls($current['media_urls'])
-                !== $this->canonicalMediaUrls($group->mediaUrls)) {
+            || MediaResolution::canonicalUrls($current['media_urls'])
+                !== MediaResolution::canonicalUrls($group->mediaUrls)) {
             throw new PostsyncerException(
                 'The PostSyncer media-upload checkpoint no longer matches this publish plan.',
             );
@@ -1157,8 +1164,8 @@ class PublishPostAction
         if (! $group instanceof PublishGroup
             || ($current['group_key'] ?? null) !== $this->groupKey($config, $group)
             || (is_array($current['media_urls'] ?? null)
-                && $this->canonicalMediaUrls($current['media_urls'])
-                    !== $this->canonicalMediaUrls($group->mediaUrls))) {
+                && MediaResolution::canonicalUrls($current['media_urls'])
+                    !== MediaResolution::canonicalUrls($group->mediaUrls))) {
             throw new PostsyncerException(
                 'The PostSyncer create checkpoint no longer matches this publish plan.',
             );
@@ -1680,8 +1687,8 @@ class PublishPostAction
                     $currentMediaUrls,
                     static fn (mixed $url): bool => is_string($url),
                 )) !== count($currentMediaUrls)
-                || $this->canonicalMediaUrls($currentMediaUrls)
-                    !== $this->canonicalMediaUrls($oldCurrentGroup->mediaUrls)) {
+                || MediaResolution::canonicalUrls($currentMediaUrls)
+                    !== MediaResolution::canonicalUrls($oldCurrentGroup->mediaUrls)) {
                 throw new PostsyncerException(
                     'The failed group media changed. Reconcile it before repairing the account mapping.'
                 );
@@ -1728,8 +1735,8 @@ class PublishPostAction
             if (! $updatedCurrentGroup instanceof PublishGroup
                 || ! is_array($updatedCurrentPlan)
                 || $updatedCurrentPlan['group_key'] === $oldCurrentKey
-                || $this->canonicalMediaUrls($updatedCurrentGroup->mediaUrls)
-                    !== $this->canonicalMediaUrls($oldCurrentGroup->mediaUrls)) {
+                || MediaResolution::canonicalUrls($updatedCurrentGroup->mediaUrls)
+                    !== MediaResolution::canonicalUrls($oldCurrentGroup->mediaUrls)) {
                 throw new PostsyncerException(
                     'The account mapping did not produce a safe replacement for the failed group.'
                 );
@@ -3198,40 +3205,22 @@ class PublishPostAction
     }
 
     /**
-     * A publish plan is a snapshot. Refuse to create another group if the post
-     * was changed outside the normal mutation guard while this job ran.
+     * Recompute the plan from fresh subject state for the fail-closed drift
+     * check. Pure plan production only — the comparison itself belongs to
+     * PlanReconciler, the single final owner (T-2-08).
      *
      * @param  array<string, mixed>  $options
-     * @param  array{hash: string, groups: list<array{index: int, group_key: string}>, options: array<string, mixed>}  $plan
+     * @return array{hash: string, groups: list<array{index: int, group_key: string}>, options: array<string, mixed>}
      */
-    private function assertPlanUnchanged(
-        Post $post,
-        array $options,
-        array $plan,
-        string $runToken,
-        ?string $leaseId = null,
-    ): bool {
+    private function recomputePlan(Post $post, array $options): array
+    {
         $post->loadMissing('workspace');
         $config = PostsyncerConfig::fromWorkspace($post->workspace);
 
-        // PlanReconciler is the single final owner of the fail-closed hash
-        // check (T-2-08). This private entry point only forwards to it; the
-        // hashing body lives in the collaborator, byte-identical to the planner.
-        return (new PlanReconciler)->assertPlanUnchanged(
-            $post,
-            $plan,
-            $runToken,
-            $leaseId,
-            function () use ($post, $options): array {
-                $post->loadMissing('workspace');
-                $currentConfig = PostsyncerConfig::fromWorkspace($post->workspace);
-
-                return $this->planMetadata(
-                    $currentConfig,
-                    $this->planner->plan($post, $currentConfig, $options),
-                    $options,
-                );
-            },
+        return $this->planMetadata(
+            $config,
+            $this->planner->plan($post, $config, $options),
+            $options,
         );
     }
 
@@ -3359,7 +3348,7 @@ class PublishPostAction
                 $mediaUrls,
                 static fn (mixed $url): bool => is_string($url),
             )) !== count($mediaUrls)
-            || $this->canonicalMediaUrls($mediaUrls) !== $this->canonicalMediaUrls($group->mediaUrls)
+            || MediaResolution::canonicalUrls($mediaUrls) !== MediaResolution::canonicalUrls($group->mediaUrls)
             || ! $this->legacyGroupKeyMatches($config, $group, (string) $current['group_key'])) {
             throw new PostsyncerException(
                 'This post has a legacy account-mapping checkpoint that cannot be repaired safely.'
@@ -3408,21 +3397,6 @@ class PublishPostAction
         }
 
         return false;
-    }
-
-    /**
-     * @param  array<mixed>  $urls
-     * @return list<string>
-     */
-    private function canonicalMediaUrls(array $urls): array
-    {
-        $canonical = [];
-
-        foreach ($urls as $url) {
-            $canonical[] = $this->stableMediaUrl((string) $url);
-        }
-
-        return $canonical;
     }
 
     /**
@@ -3696,8 +3670,8 @@ class PublishPostAction
         if ($old->language !== $new->language
             || (string) $old->workspaceId !== (string) $new->workspaceId
             || $oldPlatforms !== $newPlatforms
-            || $this->canonicalMediaUrls($old->mediaUrls)
-                !== $this->canonicalMediaUrls($new->mediaUrls)
+            || MediaResolution::canonicalUrls($old->mediaUrls)
+                !== MediaResolution::canonicalUrls($new->mediaUrls)
             || $old->captions !== $new->captions
             || $old->threadTweets !== $new->threadTweets
             || $old->firstComment !== $new->firstComment) {
@@ -3705,11 +3679,6 @@ class PublishPostAction
                 'The publish groups changed beyond their schedule; rebase is not safe.',
             );
         }
-    }
-
-    private function stableMediaUrl(string $url): string
-    {
-        return PlanReconciler::stableMediaUrl($url);
     }
 
     private function hasExistingPostId(mixed $postId): bool
