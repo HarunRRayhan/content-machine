@@ -351,14 +351,29 @@ final class PublishState
 
         foreach ($planned as $group) {
             $slot = is_array($group) && is_int($group['index'] ?? null) ? $group['index'] : null;
+            $sequence = $slot === null ? null : self::latestSequence($subject, $slot);
 
-            if ($slot === null
-                || self::invalidGroupRowMessage($subject, $slot, 1, 'postsyncer', $progress, true) !== null) {
+            // A retry appends a new sequence; the latest row is the one a
+            // resumed run validates, not necessarily the first sequence.
+            if ($sequence === null
+                || self::invalidGroupRowMessage($subject, $slot, $sequence, 'postsyncer', $progress, true) !== null) {
                 return $invalid;
             }
         }
 
         return null;
+    }
+
+    private static function latestSequence(Post|Video $subject, int $slot): ?int
+    {
+        $value = DB::table('publish_groups')
+            ->where('workspace_id', (int) $subject->workspace_id)
+            ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
+            ->where('subject_id', (int) $subject->getKey())
+            ->where('slot', $slot)
+            ->max('sequence');
+
+        return $value === null ? null : (int) $value;
     }
 
     /**
@@ -390,10 +405,18 @@ final class PublishState
         if (($row->provider ?? null) !== $provider
             || ! in_array($row->state, ['queued', 'running', 'failed', 'succeeded', 'uncertain'], true)
             || ($row->phase !== null
-                && ! in_array($row->phase, ['uploading', 'creating', 'retryable'], true))
-            || ! is_string($row->payload_hash)
-            || $row->payload_hash === ''
-            || ! hash_equals(self::groupPayloadHash($progress), $row->payload_hash)) {
+                && ! in_array($row->phase, ['uploading', 'creating', 'retryable'], true))) {
+            return $invalid;
+        }
+
+        // Hash drift is drift detection, not a replay guard (D-07). Only a
+        // resumed run treats a mismatched hash as corrupt; an identical
+        // (slot, sequence) replay stays a no-op after a re-plan refreshes
+        // signed media URLs.
+        if ($requireExisting
+            && (! is_string($row->payload_hash)
+                || $row->payload_hash === ''
+                || ! hash_equals(self::groupPayloadHash($progress), $row->payload_hash))) {
             return $invalid;
         }
 
