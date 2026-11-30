@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Publish Progress & Throughput
 status: executing
-stopped_at: Completed 03-02-PLAN.md
-last_updated: "2026-11-30T14:27:32.935Z"
+stopped_at: Completed 03-03-PLAN.md
+last_updated: "2026-11-30T15:03:50.543Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 03 execution started
-state_head: c92debbc76b9bfda9ccc3ca723c9c73c5a86ef66
+state_head: cb281794798b3861c6a16153de70c408e85a4c2e
 progress:
   total_phases: 11
   completed_phases: 2
   total_plans: 20
-  completed_plans: 15
+  completed_plans: 16
   percent: 18
 ---
 
@@ -41,7 +41,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 03 (Publish Progress & Throughput) — EXECUTING
-Plan: 3 of 7
+Plan: 4 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 03 execution started
 
@@ -77,6 +77,7 @@ Progress: [█░░░░░░░░░] 9%
 | Phase 01 P05 | 106 min | 3 tasks | 12 files |
 | Phase 03 P01 | 15 min | 3 tasks | 5 files |
 | Phase 03 P02 | 13min | 3 tasks | 7 files |
+| Phase 03-publish-progress-throughput P03 | 24min | 2 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -108,6 +109,9 @@ Recent decisions affecting current work:
 - [Phase 03]: Publish reserves 36 of the documented 60 requests/minute and sync 24, so a scheduled status-sync burst cannot spend the publish allowance; keys are provider plus job class only, never workspace or language.
 - [Phase 03]: Counters use a Carbon-derived fixed 60-second window so rollover is deterministic under a frozen clock; the existing multi-run sync tests keep their zero-wait contract.
 - [Phase 03]: A spent bucket raises a retryable 429 with a whole-second typed delay and emits a narrow provider_http event; no worker sleep and no results assignment (D-14, webhook-first settlement untouched).
+- [Phase 03-publish-progress-throughput]: Bounded waits surface a narrow PublishWaitException; the same job re-releases with the provider delay and no client sleep (D-08/D-14).
+- [Phase 03-publish-progress-throughput]: The authoritative poll counter and 12-poll cap live on the publish_groups row; poll 13 marks the checkpoint uncertain with no public publish_state flip (D-10/D-11).
+- [Phase 03-publish-progress-throughput]: The zero-wait sync job class keeps its retryable PostsyncerException contract; the new wait signal applies only to publish clients.
 
 ### Pending Todos
 
@@ -129,6 +133,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T14:27:32.648Z
-Stopped at: Completed 03-02-PLAN.md
+Last session: 2026-11-30T15:03:50.071Z
+Stopped at: Completed 03-03-PLAN.md
 Resume file: None
