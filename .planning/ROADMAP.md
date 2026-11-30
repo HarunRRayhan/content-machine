@@ -81,7 +81,7 @@ Plans:
   2. PostSyncer/SocialReins clients are injected via `app/Contracts` interfaces, and publish-path tests fake the interface instead of the HTTP layer
   3. `PublishPostAction` and `PublishVideoAction` are orchestrators over extracted collaborators under `app/Support/Postsyncer/`, with the full Postsyncer Pest suites green after each extraction
   4. After every change, the duplicate-delivery guard and the fail-closed plan-hash check still hold (dedicated tests pass)
-**Plans**: 4/5 plans executed
+**Plans**: 5/5 plans executed
 
 Plans:
 **Wave 1**
@@ -97,7 +97,7 @@ Plans:
 - [x] 02-04-PLAN.md — Extract one path-aware PublishState for post and video (hash checks staged)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 02-05-PLAN.md — Extract PlanReconciler (sole final hash owner) and MediaResolution; thin orchestrators
+- [x] 02-05-PLAN.md — Extract PlanReconciler (sole final hash owner) and MediaResolution; thin orchestrators
 
 **Cross-cutting constraints:** <!-- gsd:generated -->
 - After each extraction PR, the two adjacent states (before vs after) produce the same observable publish outcome; PublishPathGoldenTest passes unchanged after every PR (ARCH-01 adjacency edge, D-17/D-20)
@@ -223,7 +223,7 @@ publishes are observable from day one; 10 needs 6+7+8(+9); 11 needs 8+9.
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Publish Observability & Monitoring | 8/8 | Complete    | 2026-11-30 |
-| 2. Publish Path Decomposition | 4/5 | In Progress | - |
+| 2. Publish Path Decomposition | 5/5 | In Progress | - |
 | 3. Publish Progress & Throughput | 0/TBD | Not started | - |
 | 4. Routing & Multi-Tenancy Guardrails | 0/TBD | Not started | - |
 | 5. Workspace API Completeness | 0/TBD | Not started | - |
