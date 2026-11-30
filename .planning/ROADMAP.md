@@ -133,6 +133,9 @@ Plans:
 **Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 03-05-PLAN.md — Prove the duplicate guard under real PostgreSQL concurrency and enforce all-or-nothing (PUB-04)
 
+**Cross-cutting constraints:** <!-- gsd:generated -->
+- Parent finalization is order-independent: the final state is derived from all child rows, not from which child finishes last.
+
 ### Phase 4: Routing & Multi-Tenancy Guardrails
 **Goal**: The PostSyncer↔SocialReins platform-routing bug class is closed by tests, routing rules have one home, and cross-workspace leakage is blocked by a guard instead of vigilance
 **Depends on**: Phase 2
