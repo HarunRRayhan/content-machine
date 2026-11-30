@@ -58,6 +58,13 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
     public ?string $leaseId = null;
 
     /**
+     * Opt-in fan-out (D-16/D-04): new enqueues set this explicitly, while jobs
+     * already serialized on the queue deserialize with the default false and
+     * keep their legacy synchronous path.
+     */
+    public bool $fanOut = false;
+
+    /**
      * @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool, telegram_request_id?: int}  $options
      */
     public function __construct(
@@ -66,7 +73,9 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
         public readonly ?string $runToken = null,
         ?string $operationId = null,
         ?string $leaseId = null,
+        bool $fanOut = false,
     ) {
+        $this->fanOut = $fanOut;
         $this->operationId = $operationId;
         $this->leaseId = $leaseId;
         // Post covers live on the scratchpad uploads volume, mounted only on
@@ -255,6 +264,22 @@ class PublishPostJob implements ShouldBeUnique, ShouldQueue
         $attempt = $this->job?->attempts();
 
         try {
+            if ($this->fanOut) {
+                // Opt-in per-group fan-out (D-16). The legacy delegation calls
+                // below stay byte-for-byte unchanged for in-flight jobs.
+                $action->fanOut(
+                    $this->post,
+                    $this->options,
+                    $runToken,
+                    $this->operationId,
+                    $this->leaseId,
+                    $jobId,
+                    $attempt,
+                );
+
+                return;
+            }
+
             if ($this->operationId === null && $this->leaseId === null) {
                 $action->handle($this->post, $this->options, $runToken, jobId: $jobId, attempt: $attempt);
 

@@ -5,7 +5,9 @@ namespace App\Actions\Postsyncer;
 use App\Actions\Socialreins\ContinueSplitOnSocialreinsAction;
 use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
+use App\Data\Postsyncer\PublishGroupData;
 use App\Data\Postsyncer\RepairPostAccountMappingData;
+use App\Jobs\PublishPostGroupJob;
 use App\Jobs\PublishPostJob;
 use App\Models\Post;
 use App\Models\TelegramPostRequest;
@@ -179,171 +181,26 @@ class PublishPostAction
 
             if (! $this->allPlannedGroupsCompleted($progress)) {
                 foreach ($groups as $index => $group) {
-                    if (! (new PlanReconciler)->assertPlanUnchanged(
+                    // One child owns one group: the extracted per-group body
+                    // is shared with handleGroup() so provider logic has one source.
+                    if (! $this->publishPlannedGroup(
                         $post,
+                        $options,
                         $plan,
+                        $config,
+                        $client,
+                        $state,
+                        $index,
+                        $group,
                         $runToken,
                         $claimLeaseId,
-                        fn (): array => $this->recomputePlan($post, $options),
+                        $jobId,
+                        $eventOperationId,
+                        $progress,
+                        $completedGroups,
                     )) {
                         return;
                     }
-                    $groupKey = $this->groupKey($config, $group);
-                    if ($this->isAbandonedGroup($progress, $groupKey)) {
-                        throw new PostsyncerException(
-                            'This PostSyncer group was abandoned and cannot be created again.'
-                        );
-                    }
-                    $idempotencyKey = $this->idempotencyKey(
-                        (string) $progress['operation_id'],
-                        $index,
-                        $groupKey,
-                    );
-
-                    if ($this->completedGroup($completedGroups, $index, $groupKey) !== null) {
-                        continue;
-                    }
-
-                    $mediaIds = $this->reconciledMediaIdsForGroup($progress, $index, $groupKey);
-                    if ($mediaIds === null) {
-                        $mediaIds = [];
-                        $progress['state'] = 'running';
-                        $progress['current'] = [
-                            'index' => $index,
-                            'group_key' => $groupKey,
-                            'phase' => $group->mediaUrls !== [] ? 'uploading' : 'creating',
-                            'idempotency_key' => $idempotencyKey,
-                            'media_ids' => [],
-                            'media_urls' => $group->mediaUrls,
-                        ];
-                        if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
-                            return;
-                        }
-                        // D-07: recorded after the checkpoint transaction
-                        // committed — never inside it (D-04 checkpoint).
-                        $state->recordCheckpointEvent(
-                            $post,
-                            $groupKey,
-                            count($completedGroups),
-                            $progress,
-                            $jobId,
-                            $eventOperationId,
-                            $runToken,
-                        );
-
-                        if ($group->mediaUrls !== []) {
-                            $mediaIds = $client->uploadFromUrls(
-                                $group->workspaceId,
-                                $group->mediaUrls,
-                                $idempotencyKey.':media',
-                            );
-
-                            // PostSyncer can return 200 with an empty media list when a
-                            // signed/Drive URL fails to fetch. Never continue as a
-                            // text post when the planner expected images (P-57).
-                            if ($mediaIds === []) {
-                                throw new PostsyncerException(
-                                    'PostSyncer returned no media ids for '.implode(', ', $group->platforms)
-                                    .' after uploading '.count($group->mediaUrls).' url(s).'
-                                    .' Refusing to publish this group without images.'
-                                );
-                            }
-
-                            $progress['current']['phase'] = 'creating';
-                            $progress['current']['media_ids'] = $mediaIds;
-                            if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
-                                return;
-                            }
-                            $state->recordCheckpointEvent(
-                                $post,
-                                $groupKey,
-                                count($completedGroups),
-                                $progress,
-                                $jobId,
-                                $eventOperationId,
-                                $runToken,
-                            );
-                        }
-                    }
-
-                    $post->refresh();
-                    if (! $this->runTokenMatches($post->publish_progress, $runToken)
-                        || $post->publish_lease_id !== $claimLeaseId) {
-                        return;
-                    }
-
-                    $body = $this->buildPostBody($config, $group, $mediaIds);
-
-                    $progress['state'] = 'running';
-                    $progress['current'] = [
-                        'index' => $index,
-                        'group_key' => $groupKey,
-                        'phase' => 'creating',
-                        'idempotency_key' => $idempotencyKey,
-                        'media_ids' => $mediaIds,
-                        'media_urls' => $group->mediaUrls,
-                        'expected_payload' => $body,
-                    ];
-                    if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
-                        return;
-                    }
-                    $state->recordCheckpointEvent(
-                        $post,
-                        $groupKey,
-                        count($completedGroups),
-                        $progress,
-                        $jobId,
-                        $eventOperationId,
-                        $runToken,
-                    );
-
-                    $result = $client->createPost($body, $idempotencyKey.':post');
-                    $post->refresh();
-                    if (! $this->runTokenMatches($post->publish_progress, $runToken)
-                        || $post->publish_lease_id !== $claimLeaseId) {
-                        return;
-                    }
-                    $verified = $this->verifyCreatedPost(
-                        $client,
-                        $result,
-                        $config,
-                        $group,
-                        $mediaIds,
-                    );
-                    $post->refresh();
-                    if (! $this->runTokenMatches($post->publish_progress, $runToken)
-                        || $post->publish_lease_id !== $claimLeaseId) {
-                        return;
-                    }
-                    $completedGroups[] = $this->formatProgressGroup(
-                        $group,
-                        $verified,
-                        $index,
-                        $groupKey,
-                        false,
-                        $body,
-                    );
-                    usort(
-                        $completedGroups,
-                        fn (array $left, array $right): int => ((int) $left['index']) <=> ((int) $right['index']),
-                    );
-
-                    // Checkpoint each external create. A later group may fail or
-                    // the worker may be restarted before the whole plan finishes.
-                    $progress['completed_groups'] = $completedGroups;
-                    $progress['current'] = null;
-                    if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
-                        return;
-                    }
-                    $state->recordCheckpointEvent(
-                        $post,
-                        $groupKey,
-                        count($completedGroups),
-                        $progress,
-                        $jobId,
-                        $eventOperationId,
-                        $runToken,
-                    );
                 }
             }
 
@@ -462,6 +319,557 @@ class PublishPostAction
                 durationMs: $this->runDurationMs($claimedAt),
             ));
         }
+    }
+
+    /**
+     * The per-group body shared by the legacy serial path and the fan-out
+     * child path. Every provider call and checkpoint helper is the existing
+     * one: this is an extraction, not new provider logic.
+     *
+     * @param  array<string, mixed>  $options
+     * @param  array{hash: string, groups: list<array{index: int, group_key: string}>, options: array<string, mixed>}  $plan
+     * @param  array<string, mixed>  $progress
+     * @param  list<array<string, mixed>>  $completedGroups
+     */
+    private function publishPlannedGroup(
+        Post $post,
+        array $options,
+        array $plan,
+        PostsyncerConfig $config,
+        PostsyncerClientContract $client,
+        PublishState $state,
+        int $index,
+        PublishGroup $group,
+        string $runToken,
+        ?string $claimLeaseId,
+        ?string $jobId,
+        ?string $eventOperationId,
+        array &$progress,
+        array &$completedGroups,
+    ): bool {
+        if (! (new PlanReconciler)->assertPlanUnchanged(
+            $post,
+            $plan,
+            $runToken,
+            $claimLeaseId,
+            fn (): array => $this->recomputePlan($post, $options),
+        )) {
+            return false;
+        }
+        $groupKey = $this->groupKey($config, $group);
+        if ($this->isAbandonedGroup($progress, $groupKey)) {
+            throw new PostsyncerException(
+                'This PostSyncer group was abandoned and cannot be created again.'
+            );
+        }
+        $idempotencyKey = $this->idempotencyKey(
+            (string) $progress['operation_id'],
+            $index,
+            $groupKey,
+        );
+
+        if ($this->completedGroup($completedGroups, $index, $groupKey) !== null) {
+            return true;
+        }
+
+        $mediaIds = $this->reconciledMediaIdsForGroup($progress, $index, $groupKey);
+        if ($mediaIds === null) {
+            $mediaIds = [];
+            $progress['state'] = 'running';
+            $progress['current'] = [
+                'index' => $index,
+                'group_key' => $groupKey,
+                'phase' => $group->mediaUrls !== [] ? 'uploading' : 'creating',
+                'idempotency_key' => $idempotencyKey,
+                'media_ids' => [],
+                'media_urls' => $group->mediaUrls,
+            ];
+            if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+                return false;
+            }
+            // D-07: recorded after the checkpoint transaction
+            // committed — never inside it (D-04 checkpoint).
+            $state->recordCheckpointEvent(
+                $post,
+                $groupKey,
+                count($completedGroups),
+                $progress,
+                $jobId,
+                $eventOperationId,
+                $runToken,
+            );
+
+            if ($group->mediaUrls !== []) {
+                $mediaIds = $client->uploadFromUrls(
+                    $group->workspaceId,
+                    $group->mediaUrls,
+                    $idempotencyKey.':media',
+                );
+
+                // PostSyncer can return 200 with an empty media list when a
+                // signed/Drive URL fails to fetch. Never continue as a
+                // text post when the planner expected images (P-57).
+                if ($mediaIds === []) {
+                    throw new PostsyncerException(
+                        'PostSyncer returned no media ids for '.implode(', ', $group->platforms)
+                        .' after uploading '.count($group->mediaUrls).' url(s).'
+                        .' Refusing to publish this group without images.'
+                    );
+                }
+
+                $progress['current']['phase'] = 'creating';
+                $progress['current']['media_ids'] = $mediaIds;
+                if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+                    return false;
+                }
+                $state->recordCheckpointEvent(
+                    $post,
+                    $groupKey,
+                    count($completedGroups),
+                    $progress,
+                    $jobId,
+                    $eventOperationId,
+                    $runToken,
+                );
+            }
+        }
+
+        $post->refresh();
+        if (! $this->runTokenMatches($post->publish_progress, $runToken)
+            || $post->publish_lease_id !== $claimLeaseId) {
+            return false;
+        }
+
+        $body = $this->buildPostBody($config, $group, $mediaIds);
+
+        $progress['state'] = 'running';
+        $progress['current'] = [
+            'index' => $index,
+            'group_key' => $groupKey,
+            'phase' => 'creating',
+            'idempotency_key' => $idempotencyKey,
+            'media_ids' => $mediaIds,
+            'media_urls' => $group->mediaUrls,
+            'expected_payload' => $body,
+        ];
+        if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+            return false;
+        }
+        $state->recordCheckpointEvent(
+            $post,
+            $groupKey,
+            count($completedGroups),
+            $progress,
+            $jobId,
+            $eventOperationId,
+            $runToken,
+        );
+
+        $result = $client->createPost($body, $idempotencyKey.':post');
+        $post->refresh();
+        if (! $this->runTokenMatches($post->publish_progress, $runToken)
+            || $post->publish_lease_id !== $claimLeaseId) {
+            return false;
+        }
+        $verified = $this->verifyCreatedPost(
+            $client,
+            $result,
+            $config,
+            $group,
+            $mediaIds,
+        );
+        $post->refresh();
+        if (! $this->runTokenMatches($post->publish_progress, $runToken)
+            || $post->publish_lease_id !== $claimLeaseId) {
+            return false;
+        }
+        $completedGroups[] = $this->formatProgressGroup(
+            $group,
+            $verified,
+            $index,
+            $groupKey,
+            false,
+            $body,
+        );
+        usort(
+            $completedGroups,
+            fn (array $left, array $right): int => ((int) $left['index']) <=> ((int) $right['index']),
+        );
+
+        // Checkpoint each external create. A later group may fail or
+        // the worker may be restarted before the whole plan finishes.
+        $progress['completed_groups'] = $completedGroups;
+        $progress['current'] = null;
+        if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+            return false;
+        }
+        $state->recordCheckpointEvent(
+            $post,
+            $groupKey,
+            count($completedGroups),
+            $progress,
+            $jobId,
+            $eventOperationId,
+            $runToken,
+        );
+
+        return true;
+    }
+
+    /**
+     * D-16/D-20: turn a claimed run into one child job per planned group.
+     *
+     * The parent claims and prepares the run exactly like the legacy path,
+     * freezes the plan into the checkpoint, creates one row per slot (sequence
+     * 1) with its own lease/run token and dispatches exactly one child job per
+     * row. It never writes the subject's final publish_state (D-17).
+     *
+     * @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool, telegram_request_id?: int}  $options
+     */
+    public function fanOut(
+        Post $post,
+        array $options,
+        ?string $runToken = null,
+        ?string $operationId = null,
+        ?string $leaseId = null,
+        ?string $jobId = null,
+        ?int $attempt = null,
+    ): void {
+        $post->refresh();
+        $publishError = $post->publish_error;
+        $options = $this->normalizeOptions($options);
+        $progress = $post->publish_progress;
+
+        $runToken ??= is_string($progress['run_token'] ?? null)
+            ? $progress['run_token']
+            : (string) Str::uuid();
+
+        $guardWorkspace = $post->workspace ?? new Workspace;
+        $state = new PublishState(
+            PostsyncerConfig::fromWorkspace($guardWorkspace),
+            $guardWorkspace,
+            $this->recorder,
+        );
+        if ($state->alreadySucceeded($post)) {
+            return;
+        }
+
+        $claimed = $this->claimPost($post, $options, $runToken, $operationId, $leaseId, $jobId);
+        if ($claimed === null) {
+            return;
+        }
+
+        $post = $claimed;
+        $progress = $post->publish_progress;
+        $claimLeaseId = $post->publish_lease_id;
+
+        // Claim event is recorded after claimPost()'s transaction returned.
+        $this->recorder->record(PublishEventData::claim(
+            workspaceId: $post->workspace_id,
+            publishableType: $post::class,
+            publishableId: (int) $post->getKey(),
+            jobId: $jobId,
+            operationId: $operationId,
+            runToken: $runToken,
+        ));
+        $post->loadMissing('workspace');
+        $this->assertFirstPublish($post, $options);
+        $config = PostsyncerConfig::fromWorkspace($post->workspace);
+        $state = new PublishState($config, $post->workspace, $this->recorder);
+        if (! $config->publishEnabled()) {
+            throw new PostsyncerException('PostSyncer publishing is disabled in Settings.');
+        }
+
+        $groups = $this->planner->plan($post, $config, $options);
+        if ($groups === []) {
+            throw new PostsyncerException(
+                'No PostSyncer publish groups could be planned for this post.'
+            );
+        }
+
+        $plan = $this->planMetadata($config, $groups, $options);
+        $progress = $this->prepareProgress(
+            $post,
+            $progress,
+            $plan,
+            $runToken,
+            $publishError,
+            $config,
+            $groups,
+            $claimLeaseId,
+        );
+        if ($progress === null) {
+            return;
+        }
+
+        // Freeze the plan on the checkpoint BEFORE any child can run; the
+        // children re-plan only to refresh signed media URLs and fail closed
+        // on content drift through the existing PlanReconciler guard.
+        $progress['plan_hash'] = $plan['hash'];
+        $progress['planned_groups'] = $plan['groups'];
+        $progress['state'] = 'running';
+        $progress['current'] = null;
+        if (! $state->saveProgressForRun($post, $progress, $runToken, $claimLeaseId)) {
+            return;
+        }
+
+        foreach ($plan['groups'] as $planned) {
+            $slot = (int) $planned['index'];
+            $groupKey = (string) $planned['group_key'];
+            $group = $groups[$slot] ?? null;
+            $childLease = (string) Str::uuid();
+
+            $groupProgress = $progress;
+            $groupProgress['current'] = [
+                'index' => $slot,
+                'group_key' => $groupKey,
+                'phase' => $group instanceof PublishGroup && $group->mediaUrls !== []
+                    ? 'uploading'
+                    : 'creating',
+                'idempotency_key' => $this->idempotencyKey(
+                    (string) $progress['operation_id'],
+                    $slot,
+                    $groupKey,
+                ),
+                'media_ids' => [],
+                'media_urls' => $group instanceof PublishGroup ? $group->mediaUrls : [],
+            ];
+
+            // One row per planned group. Each row owns its own lease token so
+            // a sibling retry cannot cross over into this slot (D-20/T-3-09).
+            if (! PublishState::saveGroupCheckpoint(
+                $post,
+                $slot,
+                1,
+                'postsyncer',
+                $groupProgress,
+                $runToken,
+                $childLease,
+            )) {
+                return;
+            }
+
+            $data = new PublishGroupData(
+                subjectType: 'post',
+                subjectId: (int) $post->getKey(),
+                slot: $slot,
+                sequence: 1,
+                provider: 'postsyncer',
+                groupKey: $groupKey,
+                runToken: $runToken,
+                leaseToken: $childLease,
+                plannedGroups: $plan['groups'],
+                options: $options,
+                operationId: $this->eventOperationId($progress, $operationId),
+            );
+
+            dispatch(new PublishPostGroupJob($post, $data, $data->operationId, $childLease));
+        }
+    }
+
+    /**
+     * D-16/D-20: the child entry point for exactly one planned group. It runs
+     * the same per-group body the legacy serial loop uses and completes ONLY
+     * its own checkpoint row. It never finalizes the subject (D-17).
+     */
+    public function handleGroup(
+        Post $post,
+        PublishGroupData $data,
+        ?string $jobId = null,
+        ?int $attempt = null,
+    ): void {
+        $post->refresh();
+        $options = $this->normalizeOptions($data->options);
+        $progress = $post->publish_progress;
+
+        // A stale or hijacked child delivery cannot touch the subject at all.
+        // The child's own lease token gates its group row below; it is NOT the
+        // subject's lease, which belongs to the parent aggregation only (D-20).
+        if (! is_array($progress)
+            || ! $this->runTokenMatches($progress, $data->runToken)) {
+            return;
+        }
+
+        $eventOperationId = $this->eventOperationId($progress, $data->operationId);
+
+        try {
+            $post->loadMissing('workspace');
+            $config = PostsyncerConfig::fromWorkspace($post->workspace);
+            $state = new PublishState($config, $post->workspace, $this->recorder);
+            if (! $config->publishEnabled()) {
+                throw new PostsyncerException('PostSyncer publishing is disabled in Settings.');
+            }
+
+            $client = $this->postsyncerClient->forConfig(
+                $config,
+                PostsyncerClient::PUBLISH_RATE_LIMIT_WAIT_SECONDS,
+                recorder: $this->recorder,
+                workspaceId: $post->workspace_id,
+            );
+            $groups = $this->planner->plan($post, $config, $options);
+            $plan = $this->planMetadata($config, $groups, $options);
+            $group = $groups[$data->slot] ?? null;
+
+            if (! $group instanceof PublishGroup
+                || $this->groupKey($config, $group) !== $data->groupKey) {
+                throw new PostsyncerException(
+                    'The per-group publish plan no longer matches its child job.'
+                );
+            }
+
+            $completedGroups = $this->completedGroups($progress);
+            if (! $this->publishPlannedGroup(
+                $post,
+                $options,
+                $plan,
+                $config,
+                $client,
+                $state,
+                $data->slot,
+                $group,
+                $data->runToken,
+                $post->publish_lease_id,
+                $jobId,
+                $eventOperationId,
+                $progress,
+                $completedGroups,
+            )) {
+                return;
+            }
+
+            $completed = $this->completedGroup($completedGroups, $data->slot, $data->groupKey);
+            if ($completed === null) {
+                return;
+            }
+
+            // Tokens are checked with hash_equals inside PublishState before
+            // any row mutation: a stale sibling can never mark this slot done.
+            PublishState::completeGroupCheckpoint(
+                $post,
+                $data->slot,
+                $data->sequence,
+                $data->provider,
+                $data->runToken,
+                $data->leaseToken,
+                $completed,
+            );
+        } catch (PublishWaitException $exception) {
+            $this->handlePublishWait(
+                $post,
+                $exception,
+                $data->runToken,
+                $data->operationId,
+                $jobId,
+                $attempt,
+                $eventOperationId,
+                $data->leaseToken,
+                $progress,
+            );
+        }
+    }
+
+    /**
+     * D-17/D-20: the parent-only final transition. All workspace-scoped group
+     * rows are read under one query and the existing
+     * allPlannedGroupsCompleted() predicate decides whether every group
+     * settled. Finalization is order-independent and happens exactly once;
+     * a failed/uncertain child never produces a partial public state (D-18).
+     *
+     * @param  array<string, mixed>  $progress
+     * @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool, telegram_request_id?: int}  $options
+     */
+    public function aggregate(
+        Post $post,
+        array $progress,
+        array $options = [],
+        ?string $runToken = null,
+        ?string $leaseId = null,
+        ?string $operationId = null,
+        ?string $jobId = null,
+        ?int $attempt = null,
+    ): void {
+        $post->refresh();
+        $options = $this->normalizeOptions($options);
+        $runToken ??= is_string($progress['run_token'] ?? null)
+            ? $progress['run_token']
+            : null;
+
+        if ($runToken === null || ! $this->runTokenMatches($progress, $runToken)) {
+            return;
+        }
+
+        $rows = DB::table('publish_groups')
+            ->where('workspace_id', (int) $post->workspace_id)
+            ->where('subject_type', 'post')
+            ->where('subject_id', (int) $post->getKey())
+            ->where('provider', 'postsyncer')
+            ->where('run_token', $runToken)
+            ->orderBy('slot')
+            ->get();
+
+        $rowsCompleted = [];
+        foreach ($rows as $row) {
+            // D-18: an unfinished, failed or uncertain row can never flip the
+            // subject. There is no `partial` state to fall back to.
+            if ($row->state !== 'succeeded') {
+                return;
+            }
+
+            $payload = json_decode((string) $row->request, true);
+            if (! is_array($payload)) {
+                return;
+            }
+
+            $rowsCompleted[] = $payload;
+        }
+
+        if ($rows->isEmpty()) {
+            return;
+        }
+
+        $derived = $progress;
+        $derived['planned_groups'] = $progress['planned_groups'] ?? [];
+        $derived['completed_groups'] = $rowsCompleted;
+        $derived['current'] = null;
+
+        if (! $this->allPlannedGroupsCompleted($derived)) {
+            return;
+        }
+
+        $completedGroups = $this->completedGroups($progress);
+        $publishedGroups = array_map(
+            fn (array $completed): array => $this->publicGroup($completed),
+            $completedGroups,
+        );
+        $publishedGroups = array_merge($publishedGroups, $this->supplementalGroups($progress));
+
+        $progress['state'] = 'succeeded';
+        $progress['completed_groups'] = $completedGroups;
+        $progress['current'] = null;
+
+        $finalized = $this->finalizeSuccess(
+            $post,
+            $publishedGroups,
+            $progress,
+            $options,
+            $leaseId,
+        );
+
+        if (! $finalized) {
+            throw new PostsyncerException(
+                'The publish could not be finalized because its approval or cancellation state changed.'
+            );
+        }
+
+        $this->recorder->record(PublishEventData::finalize(
+            workspaceId: $post->workspace_id,
+            publishableType: $post::class,
+            publishableId: (int) $post->getKey(),
+            outcome: 'succeeded',
+            jobId: $jobId,
+            operationId: $this->eventOperationId($progress, $operationId),
+            runToken: $runToken,
+        ));
     }
 
     /**

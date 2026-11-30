@@ -285,6 +285,59 @@ final class PublishState
     }
 
     /**
+     * D-16/D-20/T-3-09: the only row mutation a per-group child is allowed to
+     * make. The target row is selected by workspace + subject + slot +
+     * sequence + provider and BOTH tokens must match with hash_equals before
+     * anything is written, so a stale or hijacked sibling can never mark
+     * another group's row as settled. The subject's publish_state is never
+     * touched here: only the parent finalizes (D-17).
+     *
+     * @param  array<string, mixed>  $groupPayload
+     */
+    public static function completeGroupCheckpoint(
+        Post|Video $subject,
+        int $slot,
+        int $sequence,
+        string $provider,
+        string $runToken,
+        ?string $leaseToken,
+        array $groupPayload,
+    ): bool {
+        return DB::transaction(function () use (
+            $subject, $slot, $sequence, $provider, $runToken, $leaseToken, $groupPayload,
+        ): bool {
+            $row = DB::table('publish_groups')
+                ->where('workspace_id', (int) $subject->workspace_id)
+                ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
+                ->where('subject_id', (int) $subject->getKey())
+                ->where('slot', $slot)
+                ->where('sequence', $sequence)
+                ->where('provider', $provider)
+                ->lockForUpdate()
+                ->first();
+
+            if ($row === null
+                || ($row->run_token ?? null) === null
+                || ! hash_equals((string) $row->run_token, $runToken)
+                || ($leaseToken !== null
+                    && (($row->lease_token ?? null) === null
+                        || ! hash_equals((string) $row->lease_token, $leaseToken)))) {
+                return false;
+            }
+
+            return (bool) DB::table('publish_groups')
+                ->where('id', $row->id)
+                ->update([
+                    'state' => 'succeeded',
+                    'phase' => null,
+                    'request' => json_encode($groupPayload, JSON_THROW_ON_ERROR),
+                    'error' => null,
+                    'updated_at' => now(),
+                ]);
+        });
+    }
+
+    /**
      * D-10/D-14: the authoritative wait counter. release() re-pushes the ORIGINAL
      * serialized job payload, so a mutated job property would be lost; the
      * count must live on the publish_groups row. One locked transaction
