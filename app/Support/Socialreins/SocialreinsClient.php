@@ -2,6 +2,7 @@
 
 namespace App\Support\Socialreins;
 
+use App\Contracts\SocialreinsClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Support\Observability\PublishEventRecorder;
 use Illuminate\Http\Client\ConnectionException;
@@ -13,7 +14,7 @@ use Illuminate\Support\Facades\Http;
  * SocialReins (brain) API v1 for one language: its set-limited token.
  * Every write carries an Idempotency-Key, except updatePost() (see there).
  */
-class SocialreinsClient
+class SocialreinsClient implements SocialreinsClientContract
 {
     /** Set by send() before each call builds its URL. */
     private string $resolved = '';
@@ -28,6 +29,20 @@ class SocialreinsClient
         private readonly ?PublishEventRecorder $recorder = null,
         private readonly ?int $workspaceId = null,
     ) {}
+
+    /**
+     * Derive a client for exactly $language, keeping the caller's recorder and
+     * workspace id so provider HTTP outcomes stay correlated (D-11). Tokens are
+     * set-limited, so the requested token must never be replaced by a default.
+     */
+    public function forLanguage(
+        SocialreinsConfig $config,
+        string $language,
+        ?PublishEventRecorder $recorder = null,
+        ?int $workspaceId = null,
+    ): SocialreinsClientContract {
+        return new self($config, $language, $recorder, $workspaceId);
+    }
 
     /**
      * POST /post-groups with the exact JSON body that was frozen for this key. `skipped`

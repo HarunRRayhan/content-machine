@@ -2,6 +2,7 @@
 
 namespace App\Support\Postsyncer;
 
+use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Support\LinkResolution\PublicUrlGuard;
 use App\Support\Observability\PublishEventRecorder;
@@ -13,7 +14,7 @@ use Illuminate\Support\Sleep;
 use Symfony\Component\Mime\MimeTypes;
 use Throwable;
 
-class PostsyncerClient
+class PostsyncerClient implements PostsyncerClientContract
 {
     /** PostSyncer's documented limit for POST /media/upload/file. */
     public const MAX_FILE_UPLOAD_BYTES = 500 * 1024 * 1024;
@@ -47,6 +48,24 @@ class PostsyncerClient
         private readonly ?PublishEventRecorder $recorder = null,
         private readonly ?int $workspaceId = null,
     ) {}
+
+    /**
+     * Derive a client bound to exactly the passed config. The seam is stateless:
+     * no workspace is resolved here, so it is safe on a queue worker.
+     */
+    public function forConfig(
+        PostsyncerConfig $config,
+        int $rateLimitWaitSeconds,
+        ?PublishEventRecorder $recorder = null,
+        ?int $workspaceId = null,
+    ): PostsyncerClientContract {
+        return new self(
+            $config,
+            rateLimitWaitSeconds: $rateLimitWaitSeconds,
+            recorder: $recorder,
+            workspaceId: $workspaceId,
+        );
+    }
 
     /** X-RateLimit-Remaining from the latest response, or null when PostSyncer did not send it. */
     public function rateLimitRemaining(): ?int
