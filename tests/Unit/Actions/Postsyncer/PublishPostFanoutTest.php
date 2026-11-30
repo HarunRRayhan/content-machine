@@ -2,6 +2,7 @@
 
 namespace Tests\Unit\Actions\Postsyncer;
 
+use App\Actions\Postsyncer\EnqueuePostPublishAction;
 use App\Actions\Postsyncer\PublishPostAction;
 use App\Data\Postsyncer\PublishGroupData;
 use App\Jobs\PublishPostGroupJob;
@@ -12,6 +13,7 @@ use App\Models\Workspace;
 use App\Support\Postsyncer\MediaUrlResolver;
 use App\Support\Postsyncer\PostPublishPlanner;
 use App\Support\Postsyncer\PostsyncerConfig;
+use App\Support\Postsyncer\PublishState;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -219,5 +221,99 @@ class PublishPostFanoutTest extends TestCase
         $this->assertInstanceOf(PublishPostJob::class, $legacy);
         $this->assertFalse($legacy->fanOut);
         $this->assertSame('post:'.$post->getKey().':run:legacy-run', $legacy->uniqueId());
+    }
+
+    public function test_child_lease_is_scoped_to_its_slot(): void
+    {
+        $runToken = 'fanout-lease-run';
+        $workspace = Workspace::factory()->create();
+        $this->configurePostWorkspace($workspace);
+        $post = $this->makePost($workspace, $runToken);
+
+        Queue::fake();
+        $this->action->fanOut($post, ['confirm_ask' => false], $runToken, 'fanout-op-1');
+
+        // A sibling slot with its own lease token: the row identity is slot +
+        // sequence + run token, never the subject alone (D-20/T-3-09).
+        $siblingLease = 'sibling-lease-token';
+        PublishState::saveGroupCheckpoint(
+            $post,
+            1,
+            1,
+            'postsyncer',
+            [
+                'version' => 1,
+                'operation_id' => 'fanout-op-1',
+                'state' => 'running',
+                'current' => ['index' => 1, 'group_key' => 'sibling-key', 'phase' => 'creating'],
+            ],
+            $runToken,
+            $siblingLease,
+        );
+
+        $sibling = DB::table('publish_groups')
+            ->where('subject_id', $post->getKey())
+            ->where('slot', 1)
+            ->first();
+        $this->assertNotNull($sibling);
+        $this->assertSame($siblingLease, $sibling->lease_token);
+        $this->assertSame($runToken, $sibling->run_token);
+
+        $payload = ['index' => 1, 'group_key' => 'sibling-key', 'post_id' => '999', 'status' => 'PUBLISHED'];
+
+        // A stale run token and a stale lease are both rejected before any
+        // row mutation; a sibling can never settle this slot.
+        $this->assertFalse(PublishState::completeGroupCheckpoint(
+            $post, 1, 1, 'postsyncer', 'stale-run', $siblingLease, $payload,
+        ));
+        $this->assertFalse(PublishState::completeGroupCheckpoint(
+            $post, 1, 1, 'postsyncer', $runToken, 'stale-lease', $payload,
+        ));
+
+        $unchanged = DB::table('publish_groups')->where('id', $sibling->id)->first();
+        $this->assertSame('running', $unchanged->state);
+        $this->assertNull($unchanged->request);
+        $this->assertSame($sibling->updated_at, $unchanged->updated_at);
+
+        // Only the matching child token may mark its own row complete.
+        $this->assertTrue(PublishState::completeGroupCheckpoint(
+            $post, 1, 1, 'postsyncer', $runToken, $siblingLease, $payload,
+        ));
+        $settled = DB::table('publish_groups')->where('id', $sibling->id)->first();
+        $this->assertSame('succeeded', $settled->state);
+        $this->assertSame('999', json_decode((string) $settled->request, true)['post_id']);
+        $this->assertSame('running', DB::table('publish_groups')
+            ->where('subject_id', $post->getKey())
+            ->where('slot', 0)
+            ->first()->state);
+    }
+
+    public function test_new_enqueue_dispatches_fanout_job(): void
+    {
+        Queue::fake();
+
+        $workspace = Workspace::factory()->create();
+        PostsyncerConfig::write($workspace, [
+            'publish_enabled' => true,
+            'api_key' => 'test-api-key',
+            'default_language' => 'bangla',
+            'languages' => [
+                'bangla' => ['workspace_id' => '15211', 'platforms' => []],
+            ],
+        ]);
+        $post = Post::factory()->for($workspace)->create(['status' => 'ready']);
+
+        (new EnqueuePostPublishAction)->handle($post, $workspace, [
+            'when' => '2026-09-02T09:20:00+06:00',
+            'platforms' => ['facebook'],
+            'confirm_ask' => false,
+        ]);
+
+        Queue::assertPushed(PublishPostJob::class, function (PublishPostJob $job): bool {
+            return $job->fanOut === true
+                && $job->runToken !== null
+                && $job->operationId !== null
+                && $job->leaseId !== null;
+        });
     }
 }

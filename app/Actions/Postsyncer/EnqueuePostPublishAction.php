@@ -344,7 +344,10 @@ class EnqueuePostPublishAction
         ?string $operationId,
         string $leaseId,
     ): void {
-        $job = new PublishPostJob($post, $options, $runToken, $operationId, $leaseId);
+        // D-04/D-16: only NEW enqueues opt into per-group fan-out. Jobs already
+        // serialized on the queue keep the explicit `fanOut = false` default
+        // and finish on the legacy synchronous path; no payload is rewritten.
+        $job = new PublishPostJob($post, $options, $runToken, $operationId, $leaseId, fanOut: true);
 
         try {
             $pending = dispatch($job)->beforeCommit();
