@@ -14,6 +14,7 @@ use App\Support\Postsyncer\PostsyncerClientFactory;
 use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
+use App\Support\Postsyncer\PublishState;
 use App\Support\Postsyncer\VideoPublishPlanner;
 use App\Support\Socialreins\SocialreinsConfig;
 use Carbon\CarbonImmutable;
@@ -64,9 +65,16 @@ class PublishVideoAction
         // already carry an operation id) and re-derived mid-run below.
         $eventOperationId = $this->eventOperationId($progress);
 
-        // A duplicate delivery after finalization must not create another
-        // PostSyncer post.
-        if ($video->publish_state === 'succeeded' && $this->hasExistingPublicGroup($video)) {
+        // D-03: the same shared guard covers the video path. Config/workspace
+        // here are only construction context; the authoritative state is
+        // rebuilt from the video's workspace after startRun below.
+        $guardWorkspace = $video->workspace ?? new Workspace;
+        $state = new PublishState(
+            PostsyncerConfig::fromWorkspace($guardWorkspace),
+            $guardWorkspace,
+            $this->recorder,
+        );
+        if ($state->alreadySucceeded($video)) {
             return;
         }
 
@@ -92,6 +100,9 @@ class PublishVideoAction
             $video->loadMissing('workspace');
             $this->assertFirstPublish($video);
             $config = PostsyncerConfig::fromWorkspace($video->workspace);
+            // D-04: rebuild the shared state from the video's workspace. The
+            // video subject has no lease columns, so no lease step ever runs.
+            $state = new PublishState($config, $video->workspace, $this->recorder);
             if (! $config->publishEnabled() || ! $config->videoPublishEnabled()) {
                 throw new PostsyncerException(PostsyncerConfig::VIDEO_PUBLISH_DISABLED_MESSAGE);
             }
@@ -160,12 +171,12 @@ class PublishVideoAction
                             'media_ids' => [],
                             'media_urls' => $group->mediaUrls,
                         ];
-                        if (! $this->saveProgressForRun($video, $progress, $runToken)) {
+                        if (! $state->saveProgressForRun($video, $progress, $runToken)) {
                             return;
                         }
                         // D-07: recorded after the checkpoint transaction
                         // committed — never inside it (D-04 checkpoint).
-                        $this->recordCheckpointEvent(
+                        $state->recordCheckpointEvent(
                             $video,
                             $groupKey,
                             count($completedGroups),
@@ -191,10 +202,10 @@ class PublishVideoAction
 
                             $progress['current']['phase'] = 'creating';
                             $progress['current']['media_ids'] = $mediaIds;
-                            if (! $this->saveProgressForRun($video, $progress, $runToken)) {
+                            if (! $state->saveProgressForRun($video, $progress, $runToken)) {
                                 return;
                             }
-                            $this->recordCheckpointEvent(
+                            $state->recordCheckpointEvent(
                                 $video,
                                 $groupKey,
                                 count($completedGroups),
@@ -222,10 +233,10 @@ class PublishVideoAction
                         'media_urls' => $group->mediaUrls,
                         'expected_payload' => $body,
                     ];
-                    if (! $this->saveProgressForRun($video, $progress, $runToken)) {
+                    if (! $state->saveProgressForRun($video, $progress, $runToken)) {
                         return;
                     }
-                    $this->recordCheckpointEvent(
+                    $state->recordCheckpointEvent(
                         $video,
                         $groupKey,
                         count($completedGroups),
@@ -267,10 +278,10 @@ class PublishVideoAction
                     // Checkpoint every external create before moving to the next group.
                     $progress['completed_groups'] = $completedGroups;
                     $progress['current'] = null;
-                    if (! $this->saveProgressForRun($video, $progress, $runToken)) {
+                    if (! $state->saveProgressForRun($video, $progress, $runToken)) {
                         return;
                     }
-                    $this->recordCheckpointEvent(
+                    $state->recordCheckpointEvent(
                         $video,
                         $groupKey,
                         count($completedGroups),
@@ -1959,42 +1970,6 @@ class PublishVideoAction
             jobId: $jobId,
             operationId: $operationId,
             runToken: $runToken,
-        ));
-    }
-
-    /**
-     * Checkpoint-stage event for one committed progress checkpoint (D-04).
-     * Must be called only AFTER the checkpoint's DB::transaction returned —
-     * never inside it (D-07). Payload carries the group key, completed
-     * count, and the persisted phase: ids, counts, and statuses only.
-     *
-     * @param  array<string, mixed>  $progress
-     */
-    private function recordCheckpointEvent(
-        Video $video,
-        string $groupKey,
-        int $completedCount,
-        array $progress,
-        ?string $jobId,
-        ?string $operationId,
-        string $runToken,
-    ): void {
-        $this->recorder->record(PublishEventData::checkpoint(
-            workspaceId: $video->workspace_id,
-            publishableType: $video::class,
-            publishableId: (int) $video->getKey(),
-            groupKey: $groupKey,
-            jobId: $jobId,
-            operationId: $operationId,
-            runToken: $runToken,
-            provider: 'postsyncer',
-            payload: [
-                'group' => $groupKey,
-                'completed' => $completedCount,
-                'phase' => is_array($progress['current'] ?? null)
-                    ? ($progress['current']['phase'] ?? null)
-                    : 'completed',
-            ],
         ));
     }
 
