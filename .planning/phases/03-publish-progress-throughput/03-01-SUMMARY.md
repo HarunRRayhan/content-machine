@@ -131,7 +131,7 @@ Each task was committed atomically:
 2. **Task 2: Fail-closed rows, replay, ordering** - `d74904a` (test/RED), `6bf68ff` (feat/GREEN)
 3. **Task 3: Both providers and video path** - `7f056b7` (feat)
 
-**Plan metadata:** pending final docs commit
+**Plan metadata:** `72077f1` (docs: complete plan)
 
 ## Verification
 
