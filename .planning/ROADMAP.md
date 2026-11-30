@@ -113,7 +113,7 @@ Plans:
   2. A publish no longer holds a queue worker for up to 5 minutes on a single provider wait (bounded polls with job re-release, or provider webhook where supported)
   3. Scheduled status-sync cannot starve a queued publish of the provider rate-limit budget
   4. A multi-group post fans out per group with zero duplicate deliveries (duplicate guards verified under concurrent execution)
-**Plans**: 5 plans
+**Plans**: 7 plans
 
 Plans:
 **Wave 1**
@@ -121,12 +121,16 @@ Plans:
 - [ ] 03-02-PLAN.md — Put global publish/sync rate-limit buckets inside the two provider clients (PUB-03)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 03-03-PLAN.md — Replace blocking provider waits with same-job re-release and a row-backed poll cap (PUB-02)
+- [ ] 03-03-PLAN.md — Replace blocking PostSyncer provider waits with same-job re-release and a row-backed poll cap (PUB-02)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 03-04-PLAN.md — Fan one child job per group with per-group leases and a parent-only final write (PUB-04)
+- [ ] 03-04-PLAN.md — Fan one post child job per group with per-group leases and a parent-only final write (PUB-04)
+- [ ] 03-06-PLAN.md — Add video and SocialReins webhook-first bounded-wait parity on the same poll cap (PUB-02)
 
 **Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 03-07-PLAN.md — Fan one video child job per group with the same parent-only final write and no lease columns (PUB-04)
+
+**Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 03-05-PLAN.md — Prove the duplicate guard under real PostgreSQL concurrency and enforce all-or-nothing (PUB-04)
 
 ### Phase 4: Routing & Multi-Tenancy Guardrails
