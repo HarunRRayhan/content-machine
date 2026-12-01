@@ -175,6 +175,9 @@ class SocialreinsSplitPublishTest extends TestCase
         $queued = $this->publish($post);
 
         Queue::assertPushed(PublishPostJob::class, 1);
+        // A split run stays synchronous until the parent aggregator is wired:
+        // fanOut() cannot finalize the PostSyncer half or hand over to SocialReins.
+        Queue::assertPushed(PublishPostJob::class, fn (PublishPostJob $job): bool => $job->fanOut === false);
         Queue::assertNotPushed(PublishSocialreinsJob::class);
         $this->assertSame(['linkedin'], $queued->publish_progress['options']['platforms']);
         $this->assertSame(['facebook'], $queued->publish_progress['split']['socialreins']['platforms']);

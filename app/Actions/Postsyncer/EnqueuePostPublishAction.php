@@ -194,6 +194,13 @@ class EnqueuePostPublishAction
                 $runToken,
                 is_string($progress['operation_id'] ?? null) ? $progress['operation_id'] : null,
                 (string) $lockedPost->publish_lease_id,
+                // A split run needs the synchronous path: only handle()'s
+                // finalizeSuccess() calls ContinueSplitOnSocialreinsAction to
+                // hand the covered platforms over. fanOut() dispatches children
+                // but cannot finalize, because the parent aggregate() trigger
+                // is a later plan (D-04/D-16/D-17). Splitting the PostSyncer
+                // half here would strand the run in `running` with no handover.
+                fanOut: $split === null && ! is_array($progress['split'] ?? null),
             );
 
             return $lockedPost;
@@ -343,11 +350,14 @@ class EnqueuePostPublishAction
         string $runToken,
         ?string $operationId,
         string $leaseId,
+        bool $fanOut = true,
     ): void {
         // D-04/D-16: only NEW enqueues opt into per-group fan-out. Jobs already
         // serialized on the queue keep the explicit `fanOut = false` default
         // and finish on the legacy synchronous path; no payload is rewritten.
-        $job = new PublishPostJob($post, $options, $runToken, $operationId, $leaseId, fanOut: true);
+        // A new split enqueue also stays synchronous until the parent
+        // aggregator is wired, so its PostSyncer half can hand over.
+        $job = new PublishPostJob($post, $options, $runToken, $operationId, $leaseId, fanOut: $fanOut);
 
         try {
             $pending = dispatch($job)->beforeCommit();

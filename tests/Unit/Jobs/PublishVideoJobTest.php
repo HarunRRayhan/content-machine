@@ -70,7 +70,9 @@ class PublishVideoJobTest extends TestCase
         $middleware = $job->middleware()[0];
 
         $this->assertSame(PublishVideoJob::TIMEOUT_SECONDS, $job->timeout);
-        $this->assertSame(3, $job->tries);
+        // D-10: the row-backed 12-poll cap governs, so the framework needs a
+        // 20-try allowance and must not kill a bounded wait with the old ceiling.
+        $this->assertSame(20, $job->tries);
         $this->assertSame([10, 60, 300], $job->backoff);
         $this->assertSame('video:'.$video->getKey().':run:run-1', $job->uniqueId());
         $this->assertSame(PublishVideoJob::UNIQUE_FOR_SECONDS, $job->uniqueFor());
