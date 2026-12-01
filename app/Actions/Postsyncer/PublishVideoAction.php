@@ -5,6 +5,8 @@ namespace App\Actions\Postsyncer;
 use App\Actions\Socialreins\ContinueSplitOnSocialreinsAction;
 use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
+use App\Data\Postsyncer\PublishGroupData;
+use App\Jobs\PublishVideoGroupJob;
 use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
@@ -147,157 +149,25 @@ class PublishVideoAction
 
             if (! $this->allPlannedGroupsCompleted($progress)) {
                 foreach ($groups as $index => $group) {
-                    if (! (new PlanReconciler)->assertPlanUnchanged(
+                    // One child owns one group: the extracted per-group body is
+                    // shared with handleGroup() so provider logic has one source.
+                    if (! $this->publishPlannedGroup(
                         $video,
+                        $options,
                         $plan,
+                        $config,
+                        $client,
+                        $state,
+                        $index,
+                        $group,
                         $runToken,
-                        null,
-                        fn (): array => $this->recomputePlan($video, $options),
+                        $jobId,
+                        $eventOperationId,
+                        $progress,
+                        $completedGroups,
                     )) {
                         return;
                     }
-                    $groupKey = $this->groupKey($config, $group);
-                    $idempotencyKey = $this->idempotencyKey(
-                        (string) $progress['operation_id'],
-                        $index,
-                        $groupKey,
-                    );
-
-                    if ($this->completedGroup($completedGroups, $index, $groupKey) !== null) {
-                        continue;
-                    }
-
-                    $mediaIds = $this->reconciledMediaIdsForGroup($progress, $index, $groupKey);
-                    if ($mediaIds === null) {
-                        $mediaIds = [];
-                        $progress['state'] = 'running';
-                        $progress['current'] = [
-                            'index' => $index,
-                            'group_key' => $groupKey,
-                            'phase' => $group->mediaUrls !== [] ? 'uploading' : 'creating',
-                            'idempotency_key' => $idempotencyKey,
-                            'media_ids' => [],
-                            'media_urls' => $group->mediaUrls,
-                        ];
-                        if (! $state->saveProgressForRun($video, $progress, $runToken)) {
-                            return;
-                        }
-                        // D-07: recorded after the checkpoint transaction
-                        // committed — never inside it (D-04 checkpoint).
-                        $state->recordCheckpointEvent(
-                            $video,
-                            $groupKey,
-                            count($completedGroups),
-                            $progress,
-                            $jobId,
-                            $eventOperationId,
-                            $runToken,
-                        );
-
-                        if ($group->mediaUrls !== []) {
-                            $mediaIds = $client->uploadFilesFromUrls(
-                                $group->workspaceId,
-                                $group->mediaUrls,
-                                $idempotencyKey.':media',
-                            );
-
-                            if ($mediaIds === []) {
-                                throw new PostsyncerException(
-                                    'PostSyncer returned no media ids after uploading the video. '
-                                    .'Refusing to publish this group without video media.'
-                                );
-                            }
-
-                            $progress['current']['phase'] = 'creating';
-                            $progress['current']['media_ids'] = $mediaIds;
-                            if (! $state->saveProgressForRun($video, $progress, $runToken)) {
-                                return;
-                            }
-                            $state->recordCheckpointEvent(
-                                $video,
-                                $groupKey,
-                                count($completedGroups),
-                                $progress,
-                                $jobId,
-                                $eventOperationId,
-                                $runToken,
-                            );
-                        }
-                    }
-
-                    $video->refresh();
-                    if (! $this->runTokenMatches($video->publish_progress, $runToken)) {
-                        return;
-                    }
-
-                    $body = $this->buildPostBody($config, $group, $mediaIds);
-                    $progress['state'] = 'running';
-                    $progress['current'] = [
-                        'index' => $index,
-                        'group_key' => $groupKey,
-                        'phase' => 'creating',
-                        'idempotency_key' => $idempotencyKey,
-                        'media_ids' => $mediaIds,
-                        'media_urls' => $group->mediaUrls,
-                        'expected_payload' => $body,
-                    ];
-                    if (! $state->saveProgressForRun($video, $progress, $runToken)) {
-                        return;
-                    }
-                    $state->recordCheckpointEvent(
-                        $video,
-                        $groupKey,
-                        count($completedGroups),
-                        $progress,
-                        $jobId,
-                        $eventOperationId,
-                        $runToken,
-                    );
-
-                    $result = $client->createPost($body, $idempotencyKey.':post');
-                    $video->refresh();
-                    if (! $this->runTokenMatches($video->publish_progress, $runToken)) {
-                        return;
-                    }
-                    $verified = $this->verifyCreatedPost(
-                        $client,
-                        $result,
-                        $config,
-                        $group,
-                        $mediaIds,
-                    );
-                    $video->refresh();
-                    if (! $this->runTokenMatches($video->publish_progress, $runToken)) {
-                        return;
-                    }
-                    $completedGroups[] = $this->formatProgressGroup(
-                        $group,
-                        $verified,
-                        $index,
-                        $groupKey,
-                        false,
-                        $body,
-                    );
-                    usort(
-                        $completedGroups,
-                        fn (array $left, array $right): int => ((int) $left['index']) <=> ((int) $right['index']),
-                    );
-
-                    // Checkpoint every external create before moving to the next group.
-                    $progress['completed_groups'] = $completedGroups;
-                    $progress['current'] = null;
-                    if (! $state->saveProgressForRun($video, $progress, $runToken)) {
-                        return;
-                    }
-                    $state->recordCheckpointEvent(
-                        $video,
-                        $groupKey,
-                        count($completedGroups),
-                        $progress,
-                        $jobId,
-                        $eventOperationId,
-                        $runToken,
-                    );
                 }
             }
 
@@ -316,52 +186,16 @@ class PublishVideoAction
             $progress['state'] = 'succeeded';
             $progress['completed_groups'] = $completedGroups;
             $progress['current'] = null;
-            $finalized = DB::transaction(function () use (
+            // The final transition lives once so the legacy handle() path and
+            // the fan-out parent's aggregate() cannot drift apart (D-17).
+            $finalized = $this->finalizeSuccess(
                 $video,
-                $options,
-                $plan,
                 $publishedGroups,
                 $progress,
+                $plan,
+                $options,
                 $runToken,
-            ): bool {
-                $lockedVideo = Video::query()
-                    ->whereKey($video->getKey())
-                    ->lockForUpdate()
-                    ->firstOrFail();
-                if (! $this->runTokenMatches($lockedVideo->publish_progress, $runToken)) {
-                    return false;
-                }
-
-                if (! $lockedVideo->isPublishInProgress()) {
-                    throw new PostsyncerException(
-                        'The video publish state changed before finalization. Retry the publish.'
-                    );
-                }
-
-                $lockedVideo->loadMissing('workspace');
-                $latestConfig = PostsyncerConfig::fromWorkspace($lockedVideo->workspace);
-                $latestGroups = $this->planner->plan($lockedVideo, $latestConfig, $options);
-                $latestPlan = $this->planMetadata($latestConfig, $latestGroups, $options);
-
-                if (! PlanReconciler::planHashesMatch($latestPlan, $plan)
-                    || $latestPlan['groups'] !== $plan['groups']) {
-                    throw new PostsyncerException(
-                        'The video changed while the PostSyncer publish was running. '
-                        .'The external groups were not finalized in Content Machine.'
-                    );
-                }
-
-                $lockedVideo->forceFill([
-                    'postsyncer' => array_merge($lockedVideo->postsyncer ?? [], ['groups' => $publishedGroups]),
-                    'status' => $this->hasScheduledCompletedGroup($publishedGroups) ? 'scheduled' : 'posted',
-                    'publish_state' => 'succeeded',
-                    'publish_error' => null,
-                    'publish_progress' => $progress,
-                ])->save();
-                app(ContinueSplitOnSocialreinsAction::class)->handle($lockedVideo);
-
-                return true;
-            });
+            );
 
             // D-07: recorded AFTER the finalize transaction returned — never
             // inside it. Observation only: publish behavior unchanged.
@@ -440,6 +274,645 @@ class PublishVideoAction
                 runToken: $runToken,
             ));
         }
+    }
+
+    /**
+     * The per-group body shared by the legacy serial path and the fan-out
+     * child path. Every provider call and checkpoint helper is the existing
+     * video one: this is an extraction, not new provider logic. Video keeps its
+     * no-lease asymmetry — saveProgressForRun() is called without a lease.
+     *
+     * @param  array<string, mixed>  $options
+     * @param  array{hash: string, groups: list<array{index: int, group_key: string}>, options: array<string, mixed>}  $plan
+     * @param  array<string, mixed>  $progress
+     * @param  list<array<string, mixed>>  $completedGroups
+     */
+    private function publishPlannedGroup(
+        Video $video,
+        array $options,
+        array $plan,
+        PostsyncerConfig $config,
+        PostsyncerClientContract $client,
+        PublishState $state,
+        int $index,
+        PublishGroup $group,
+        string $runToken,
+        ?string $jobId,
+        ?string $eventOperationId,
+        array &$progress,
+        array &$completedGroups,
+    ): bool {
+        if (! (new PlanReconciler)->assertPlanUnchanged(
+            $video,
+            $plan,
+            $runToken,
+            null,
+            fn (): array => $this->recomputePlan($video, $options),
+        )) {
+            return false;
+        }
+        $groupKey = $this->groupKey($config, $group);
+        $idempotencyKey = $this->idempotencyKey(
+            (string) $progress['operation_id'],
+            $index,
+            $groupKey,
+        );
+
+        if ($this->completedGroup($completedGroups, $index, $groupKey) !== null) {
+            return true;
+        }
+
+        $mediaIds = $this->reconciledMediaIdsForGroup($progress, $index, $groupKey);
+        if ($mediaIds === null) {
+            $mediaIds = [];
+            $progress['state'] = 'running';
+            $progress['current'] = [
+                'index' => $index,
+                'group_key' => $groupKey,
+                'phase' => $group->mediaUrls !== [] ? 'uploading' : 'creating',
+                'idempotency_key' => $idempotencyKey,
+                'media_ids' => [],
+                'media_urls' => $group->mediaUrls,
+            ];
+            if (! $state->saveProgressForRun($video, $progress, $runToken)) {
+                return false;
+            }
+            // D-07: recorded after the checkpoint transaction
+            // committed — never inside it (D-04 checkpoint).
+            $state->recordCheckpointEvent(
+                $video,
+                $groupKey,
+                count($completedGroups),
+                $progress,
+                $jobId,
+                $eventOperationId,
+                $runToken,
+            );
+
+            if ($group->mediaUrls !== []) {
+                $mediaIds = $client->uploadFilesFromUrls(
+                    $group->workspaceId,
+                    $group->mediaUrls,
+                    $idempotencyKey.':media',
+                );
+
+                if ($mediaIds === []) {
+                    throw new PostsyncerException(
+                        'PostSyncer returned no media ids after uploading the video. '
+                        .'Refusing to publish this group without video media.'
+                    );
+                }
+
+                $progress['current']['phase'] = 'creating';
+                $progress['current']['media_ids'] = $mediaIds;
+                if (! $state->saveProgressForRun($video, $progress, $runToken)) {
+                    return false;
+                }
+                $state->recordCheckpointEvent(
+                    $video,
+                    $groupKey,
+                    count($completedGroups),
+                    $progress,
+                    $jobId,
+                    $eventOperationId,
+                    $runToken,
+                );
+            }
+        }
+
+        $video->refresh();
+        if (! $this->runTokenMatches($video->publish_progress, $runToken)) {
+            return false;
+        }
+
+        $body = $this->buildPostBody($config, $group, $mediaIds);
+        $progress['state'] = 'running';
+        $progress['current'] = [
+            'index' => $index,
+            'group_key' => $groupKey,
+            'phase' => 'creating',
+            'idempotency_key' => $idempotencyKey,
+            'media_ids' => $mediaIds,
+            'media_urls' => $group->mediaUrls,
+            'expected_payload' => $body,
+        ];
+        if (! $state->saveProgressForRun($video, $progress, $runToken)) {
+            return false;
+        }
+        $state->recordCheckpointEvent(
+            $video,
+            $groupKey,
+            count($completedGroups),
+            $progress,
+            $jobId,
+            $eventOperationId,
+            $runToken,
+        );
+
+        $result = $client->createPost($body, $idempotencyKey.':post');
+        $video->refresh();
+        if (! $this->runTokenMatches($video->publish_progress, $runToken)) {
+            return false;
+        }
+        $verified = $this->verifyCreatedPost(
+            $client,
+            $result,
+            $config,
+            $group,
+            $mediaIds,
+        );
+        $video->refresh();
+        if (! $this->runTokenMatches($video->publish_progress, $runToken)) {
+            return false;
+        }
+        $completedGroups[] = $this->formatProgressGroup(
+            $group,
+            $verified,
+            $index,
+            $groupKey,
+            false,
+            $body,
+        );
+        usort(
+            $completedGroups,
+            fn (array $left, array $right): int => ((int) $left['index']) <=> ((int) $right['index']),
+        );
+
+        // Checkpoint every external create before moving to the next group.
+        $progress['completed_groups'] = $completedGroups;
+        $progress['current'] = null;
+        if (! $state->saveProgressForRun($video, $progress, $runToken)) {
+            return false;
+        }
+        $state->recordCheckpointEvent(
+            $video,
+            $groupKey,
+            count($completedGroups),
+            $progress,
+            $jobId,
+            $eventOperationId,
+            $runToken,
+        );
+
+        return true;
+    }
+
+    /**
+     * D-16/D-20: turn a started video run into one child job per planned group.
+     *
+     * The parent starts and prepares the run exactly like the legacy path,
+     * freezes the plan into the checkpoint, creates one row per slot (sequence
+     * 1) with its own lease/run token and dispatches exactly one child per row.
+     * It never writes the subject's final publish_state (D-17), and video never
+     * writes a subject lease column (D-20).
+     *
+     * @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool}  $options
+     */
+    public function fanOut(
+        Video $video,
+        array $options,
+        ?string $runToken = null,
+        ?string $jobId = null,
+        ?int $attempt = null,
+    ): void {
+        $video->refresh();
+        $publishError = $video->publish_error;
+        $options = $this->normalizeOptions($options);
+        $progress = $video->publish_progress;
+
+        // Direct callers may resume the current checkpoint. Legacy queued
+        // deliveries are fenced by PublishVideoJob before reaching here.
+        $runToken ??= is_string($progress['run_token'] ?? null)
+            ? $progress['run_token']
+            : (string) Str::uuid();
+
+        $guardWorkspace = $video->workspace ?? new Workspace;
+        $state = new PublishState(
+            PostsyncerConfig::fromWorkspace($guardWorkspace),
+            $guardWorkspace,
+            $this->recorder,
+        );
+        if ($state->alreadySucceeded($video)) {
+            return;
+        }
+
+        if (! $this->startRun($video, $runToken)) {
+            return;
+        }
+
+        // Claim event is recorded after startRun()'s transaction returned.
+        $this->recorder->record(PublishEventData::claim(
+            workspaceId: $video->workspace_id,
+            publishableType: $video::class,
+            publishableId: (int) $video->getKey(),
+            jobId: $jobId,
+            runToken: $runToken,
+        ));
+
+        $video->refresh();
+        $progress = $video->publish_progress;
+
+        try {
+            $video->loadMissing('workspace');
+            $this->assertFirstPublish($video);
+            $config = PostsyncerConfig::fromWorkspace($video->workspace);
+            $state = new PublishState($config, $video->workspace, $this->recorder);
+            if (! $config->publishEnabled() || ! $config->videoPublishEnabled()) {
+                throw new PostsyncerException(PostsyncerConfig::VIDEO_PUBLISH_DISABLED_MESSAGE);
+            }
+
+            $groups = $this->planner->plan($video, $config, $options);
+            if ($groups === []) {
+                throw new PostsyncerException(
+                    'No PostSyncer publish groups could be planned for this video.'
+                );
+            }
+
+            $plan = $this->planMetadata($config, $groups, $options);
+            $progress = $this->prepareProgress(
+                $video,
+                $progress,
+                $plan,
+                $runToken,
+                $publishError,
+                $config,
+                $groups,
+            );
+            if ($progress === null) {
+                return;
+            }
+            $eventOperationId = $this->eventOperationId($progress);
+
+            // Freeze the plan on the checkpoint BEFORE any child can run. The
+            // children re-plan only to refresh signed media URLs and fail closed
+            // on content drift through the existing PlanReconciler guard.
+            $progress['plan_hash'] = $plan['hash'];
+            $progress['planned_groups'] = $plan['groups'];
+            $progress['state'] = 'running';
+            $progress['current'] = null;
+            if (! $state->saveProgressForRun($video, $progress, $runToken)) {
+                return;
+            }
+
+            foreach ($plan['groups'] as $planned) {
+                $slot = (int) $planned['index'];
+                $groupKey = (string) $planned['group_key'];
+                $group = $groups[$slot] ?? null;
+                // The group row owns its own lease token; the video subject has
+                // no lease columns at all (D-20).
+                $childLease = (string) Str::uuid();
+
+                $groupProgress = $progress;
+                $groupProgress['current'] = [
+                    'index' => $slot,
+                    'group_key' => $groupKey,
+                    'phase' => $group instanceof PublishGroup && $group->mediaUrls !== []
+                        ? 'uploading'
+                        : 'creating',
+                    'idempotency_key' => $this->idempotencyKey(
+                        (string) $progress['operation_id'],
+                        $slot,
+                        $groupKey,
+                    ),
+                    'media_ids' => [],
+                    'media_urls' => $group instanceof PublishGroup ? $group->mediaUrls : [],
+                ];
+
+                if (! PublishState::saveGroupCheckpoint(
+                    $video,
+                    $slot,
+                    1,
+                    'postsyncer',
+                    $groupProgress,
+                    $runToken,
+                    $childLease,
+                )) {
+                    return;
+                }
+
+                $data = new PublishGroupData(
+                    subjectType: 'video',
+                    subjectId: (int) $video->getKey(),
+                    slot: $slot,
+                    sequence: 1,
+                    provider: 'postsyncer',
+                    groupKey: $groupKey,
+                    runToken: $runToken,
+                    leaseToken: $childLease,
+                    plannedGroups: $plan['groups'],
+                    options: $options,
+                    operationId: $eventOperationId,
+                );
+
+                dispatch(new PublishVideoGroupJob($video, $data, $data->operationId, $childLease));
+            }
+        } catch (PublishWaitException $exception) {
+            // Planning/checkpointing never waits today, but keep the same
+            // same-job release seam as the legacy path if one surfaces (D-08).
+            $this->handlePublishWait(
+                $video,
+                $exception,
+                $runToken,
+                $jobId,
+                $attempt,
+                $eventOperationId ?? $this->eventOperationId($video->publish_progress),
+                is_array($video->publish_progress) ? $video->publish_progress : null,
+            );
+        }
+    }
+
+    /**
+     * D-16/D-20: the child entry point for exactly one planned video group. It
+     * runs the same per-group body the legacy serial loop uses and settles ONLY
+     * its own checkpoint row. It never finalizes the subject (D-17).
+     */
+    public function handleGroup(
+        Video $video,
+        PublishGroupData $data,
+        ?string $jobId = null,
+        ?int $attempt = null,
+    ): void {
+        $video->refresh();
+        $options = $this->normalizeOptions($data->options);
+        $progress = $video->publish_progress;
+
+        // A stale or hijacked child delivery cannot touch the subject at all.
+        // The child's own lease token gates its group row below; it is NOT the
+        // subject's lease, which does not exist on the video path (D-20).
+        if (! is_array($progress) || ! $this->runTokenMatches($progress, $data->runToken)) {
+            return;
+        }
+
+        $eventOperationId = $this->eventOperationId($progress) ?? $data->operationId;
+
+        try {
+            $video->loadMissing('workspace');
+            $config = PostsyncerConfig::fromWorkspace($video->workspace);
+            $state = new PublishState($config, $video->workspace, $this->recorder);
+            if (! $config->publishEnabled() || ! $config->videoPublishEnabled()) {
+                throw new PostsyncerException(PostsyncerConfig::VIDEO_PUBLISH_DISABLED_MESSAGE);
+            }
+
+            $client = $this->postsyncerClient->forConfig(
+                $config,
+                PostsyncerClient::PUBLISH_RATE_LIMIT_WAIT_SECONDS,
+                recorder: $this->recorder,
+                workspaceId: $video->workspace_id,
+            );
+            $groups = $this->planner->plan($video, $config, $options);
+            $plan = $this->planMetadata($config, $groups, $options);
+            $group = $groups[$data->slot] ?? null;
+
+            if (! $group instanceof PublishGroup
+                || $this->groupKey($config, $group) !== $data->groupKey) {
+                throw new PostsyncerException(
+                    'The per-group publish plan no longer matches its child job.'
+                );
+            }
+
+            $completedGroups = $this->completedGroups($progress);
+            if (! $this->publishPlannedGroup(
+                $video,
+                $options,
+                $plan,
+                $config,
+                $client,
+                $state,
+                $data->slot,
+                $group,
+                $data->runToken,
+                $jobId,
+                $eventOperationId,
+                $progress,
+                $completedGroups,
+            )) {
+                return;
+            }
+
+            $completed = $this->completedGroup($completedGroups, $data->slot, $data->groupKey);
+            if ($completed === null) {
+                return;
+            }
+
+            // Tokens are hash_equals-checked inside PublishState before any
+            // row mutation: a stale sibling can never mark this slot done.
+            PublishState::completeGroupCheckpoint(
+                $video,
+                $data->slot,
+                $data->sequence,
+                $data->provider,
+                $data->runToken,
+                $data->leaseToken,
+                $completed,
+            );
+        } catch (PublishWaitException $exception) {
+            // Reuse the 03-06 video wait catch unchanged: the row counter is
+            // authoritative and the child job owns the release (no new wait job).
+            $this->handlePublishWait(
+                $video,
+                $exception,
+                $data->runToken,
+                $jobId,
+                $attempt,
+                $eventOperationId,
+                $progress,
+            );
+        }
+    }
+
+    /**
+     * D-17/D-20: the parent-only final transition. All workspace-scoped video
+     * group rows are read under one query and the existing
+     * allPlannedGroupsCompleted() predicate decides whether every group settled.
+     * Finalization is order-independent and happens exactly once; a failed or
+     * uncertain child never produces a partial public state (D-18).
+     *
+     * @param  array<string, mixed>  $progress
+     * @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool}  $options
+     */
+    public function aggregate(
+        Video $video,
+        array $progress,
+        array $options = [],
+        ?string $runToken = null,
+        ?string $operationId = null,
+        ?string $jobId = null,
+        ?int $attempt = null,
+    ): void {
+        $video->refresh();
+        $options = $this->normalizeOptions($options);
+        $runToken ??= is_string($progress['run_token'] ?? null)
+            ? $progress['run_token']
+            : null;
+
+        if ($runToken === null || ! $this->runTokenMatches($progress, $runToken)) {
+            return;
+        }
+
+        $rows = DB::table('publish_groups')
+            ->where('workspace_id', (int) $video->workspace_id)
+            ->where('subject_type', 'video')
+            ->where('subject_id', (int) $video->getKey())
+            ->where('provider', 'postsyncer')
+            ->where('run_token', $runToken)
+            ->orderBy('slot')
+            ->get();
+
+        $rowsCompleted = [];
+        foreach ($rows as $row) {
+            // D-18: an unfinished, failed or uncertain row can never flip the
+            // subject. There is no `partial` state to fall back to.
+            if ($row->state !== 'succeeded') {
+                return;
+            }
+
+            $payload = json_decode((string) $row->request, true);
+            if (! is_array($payload)) {
+                return;
+            }
+
+            $rowsCompleted[] = $payload;
+        }
+
+        if ($rows->isEmpty()) {
+            return;
+        }
+
+        $derived = $progress;
+        $derived['planned_groups'] = $progress['planned_groups'] ?? [];
+        $derived['completed_groups'] = $rowsCompleted;
+        $derived['current'] = null;
+
+        if (! $this->allPlannedGroupsCompleted($derived)) {
+            return;
+        }
+
+        $completedGroups = $this->completedGroups($progress);
+        $publishedGroups = array_map(
+            fn (array $completed): array => $this->publicGroup($completed),
+            $completedGroups,
+        );
+
+        $progress['state'] = 'succeeded';
+        $progress['completed_groups'] = $completedGroups;
+        $progress['current'] = null;
+
+        // Reconcile against the plan frozen by fanOut(), not a fresh re-plan:
+        // aggregation must be order-independent and drift-fenced like handle().
+        // Rebuild the exact (index, group_key) shape planMetadata persists so
+        // a malformed frozen plan fails closed instead of being finalized.
+        $frozen = $progress['planned_groups'] ?? null;
+        if (! is_array($frozen)) {
+            return;
+        }
+        $frozenGroups = [];
+        foreach ($frozen as $planned) {
+            if (! is_array($planned)
+                || ! is_int($planned['index'] ?? null)
+                || ! is_string($planned['group_key'] ?? null)) {
+                return;
+            }
+            $frozenGroups[] = [
+                'index' => $planned['index'],
+                'group_key' => $planned['group_key'],
+            ];
+        }
+
+        $plan = [
+            'hash' => (string) ($progress['plan_hash'] ?? ''),
+            'groups' => $frozenGroups,
+            'options' => $options,
+        ];
+        $finalized = $this->finalizeSuccess(
+            $video,
+            $publishedGroups,
+            $progress,
+            $plan,
+            $options,
+            $runToken,
+        );
+
+        if (! $finalized) {
+            throw new PostsyncerException(
+                'The publish could not be finalized because its approval or cancellation state changed.'
+            );
+        }
+
+        $this->recorder->record(PublishEventData::finalize(
+            workspaceId: $video->workspace_id,
+            publishableType: $video::class,
+            publishableId: (int) $video->getKey(),
+            outcome: 'succeeded',
+            jobId: $jobId,
+            operationId: $this->eventOperationId($progress) ?? $operationId,
+            runToken: $runToken,
+        ));
+    }
+
+    /**
+     * The single final-state writer shared by the legacy handle() path and the
+     * fan-out parent's aggregate() (D-17). Video merges its published groups
+     * into the existing `postsyncer` attribute; it writes no lease column.
+     *
+     * @param  list<array<string, mixed>>  $publishedGroups
+     * @param  array{hash: string, groups: list<array{index: int, group_key: string}>, options: array<string, mixed>}  $plan
+     * @param  array<string, mixed>  $progress
+     * @param  array<string, mixed>  $options
+     */
+    private function finalizeSuccess(
+        Video $video,
+        array $publishedGroups,
+        array $progress,
+        array $plan,
+        array $options,
+        string $runToken,
+    ): bool {
+        return DB::transaction(function () use (
+            $video,
+            $options,
+            $plan,
+            $publishedGroups,
+            $progress,
+            $runToken,
+        ): bool {
+            $lockedVideo = Video::query()
+                ->whereKey($video->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+            if (! $this->runTokenMatches($lockedVideo->publish_progress, $runToken)) {
+                return false;
+            }
+
+            if (! $lockedVideo->isPublishInProgress()) {
+                throw new PostsyncerException(
+                    'The video publish state changed before finalization. Retry the publish.'
+                );
+            }
+
+            $lockedVideo->loadMissing('workspace');
+            $latestConfig = PostsyncerConfig::fromWorkspace($lockedVideo->workspace);
+            $latestGroups = $this->planner->plan($lockedVideo, $latestConfig, $options);
+            $latestPlan = $this->planMetadata($latestConfig, $latestGroups, $options);
+
+            if (! PlanReconciler::planHashesMatch($latestPlan, $plan)
+                || $latestPlan['groups'] !== $plan['groups']) {
+                throw new PostsyncerException(
+                    'The video changed while the PostSyncer publish was running. '
+                    .'The external groups were not finalized in Content Machine.'
+                );
+            }
+
+            $lockedVideo->forceFill([
+                'postsyncer' => array_merge($lockedVideo->postsyncer ?? [], ['groups' => $publishedGroups]),
+                'status' => $this->hasScheduledCompletedGroup($publishedGroups) ? 'scheduled' : 'posted',
+                'publish_state' => 'succeeded',
+                'publish_error' => null,
+                'publish_progress' => $progress,
+            ])->save();
+            app(ContinueSplitOnSocialreinsAction::class)->handle($lockedVideo);
+
+            return true;
+        });
     }
 
     /**

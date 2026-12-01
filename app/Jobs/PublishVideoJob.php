@@ -41,13 +41,22 @@ class PublishVideoJob implements ShouldBeUnique, ShouldQueue
     public array $backoff = [10, 60, 300];
 
     /**
+     * Opt-in fan-out (D-16/D-04): new enqueues set this explicitly, while jobs
+     * already serialized on the queue deserialize with the default false and
+     * keep their legacy synchronous path.
+     */
+    public bool $fanOut = false;
+
+    /**
      * @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool}  $options
      */
     public function __construct(
         public readonly Video $video,
         public readonly array $options = [],
         public readonly ?string $runToken = null,
+        bool $fanOut = false,
     ) {
+        $this->fanOut = $fanOut;
         $this->onConnection('postsyncer')->onQueue(
             (string) config('queue.connections.postsyncer.queue', 'postsyncer'),
         );
@@ -156,6 +165,24 @@ class PublishVideoJob implements ShouldBeUnique, ShouldQueue
         // dispatch fallbacks) — events stay queryable via operation/run ids.
         $jobId = $this->job?->uuid();
         $attempt = $this->job?->attempts();
+
+        if ($this->fanOut) {
+            // Opt-in per-group fan-out (D-16). The legacy delegation calls
+            // below stay byte-for-byte unchanged for in-flight jobs.
+            try {
+                $action->fanOut(
+                    $this->video,
+                    $this->options,
+                    $runToken,
+                    jobId: $jobId,
+                    attempt: $attempt,
+                );
+            } catch (PublishWaitException $exception) {
+                $this->releaseWait($exception);
+            }
+
+            return;
+        }
 
         if ($runToken === null) {
             try {
