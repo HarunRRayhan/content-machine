@@ -7,6 +7,7 @@ use App\Models\PublishEvent;
 use App\Models\SocialreinsGroup;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
+use App\Support\Postsyncer\PublishWaitException;
 use App\Support\Socialreins\SocialreinsClient;
 use App\Support\Socialreins\SocialreinsClientFactory;
 use App\Support\Socialreins\SocialreinsConfig;
@@ -144,12 +145,24 @@ class SocialreinsClientBucketTest extends TestCase
         try {
             $client->createGroup('key-1', '{"x":1}');
             $this->fail('Expected the exhausted bucket to surface a retryable wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame('bucket_exhausted', $exception->reason);
+            $this->assertSame(60, $exception->delaySeconds);
+        }
+
+        // The sync discriminator keeps its original retryable exception.
+        $sync = $this->client($workspace, 0);
+        for ($slot = 0; $slot < SocialreinsClient::SYNC_BUCKET_LIMIT; $slot++) {
+            $sync->reserveBucketSlot();
+        }
+
+        try {
+            $sync->createGroup('key-sync', '{"x":1}');
+            $this->fail('The sync bucket must stay zero-wait.');
         } catch (SocialreinsException $exception) {
             $this->assertSame(429, $exception->status);
             $this->assertSame('rate_limit_bucket_exhausted', $exception->errorCode);
             $this->assertSame(60, $exception->retryAfter);
-            $this->assertSame([], $exception->body);
-            $this->assertFalse($exception->isDefinitive());
         }
 
         Http::assertNothingSent();

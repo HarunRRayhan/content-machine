@@ -1,0 +1,123 @@
+- generic [ref=f4e2]:
+  - generic [ref=f4e3]:
+    - generic [ref=f4e7]:
+      - list [ref=f4e9]:
+        - listitem [ref=f4e10]:
+          - link "Content Machine" [ref=f4e11] [cursor=pointer]:
+            - /url: /dashboard
+      - generic [ref=f4e19]:
+        - generic [ref=f4e20]: Platform
+        - list [ref=f4e21]:
+          - listitem [ref=f4e22]:
+            - link "Dashboard" [ref=f4e23] [cursor=pointer]:
+              - /url: /dashboard
+          - listitem [ref=f4e30]:
+            - link "Observability" [ref=f4e31] [cursor=pointer]:
+              - /url: /dashboard/observability
+          - listitem [ref=f4e35]:
+            - link "Scratch Pad" [ref=f4e36] [cursor=pointer]:
+              - /url: /scratchpad
+          - listitem [ref=f4e41]:
+            - link "Posts" [ref=f4e42] [cursor=pointer]:
+              - /url: /posts
+          - listitem [ref=f4e48]:
+            - button "Videos" [ref=f4e49]
+          - listitem [ref=f4e58]:
+            - link "Calendar" [ref=f4e59] [cursor=pointer]:
+              - /url: /calendar
+          - listitem [ref=f4e64]:
+            - button "Media" [ref=f4e65]
+          - listitem [ref=f4e74]:
+            - link "Team" [ref=f4e75] [cursor=pointer]:
+              - /url: /dashboard/team
+          - listitem [ref=f4e82]:
+            - link "API access" [ref=f4e83] [cursor=pointer]:
+              - /url: /dashboard/team/api-tokens
+          - listitem [ref=f4e90]:
+            - button "Settings" [ref=f4e91]
+      - generic [ref=f4e98]:
+        - list [ref=f4e101]:
+          - listitem [ref=f4e102]:
+            - link "Repository" [ref=f4e103] [cursor=pointer]:
+              - /url: https://github.com/HarunRRayhan/content-machine
+          - listitem [ref=f4e110]:
+            - link "Documentation" [ref=f4e111] [cursor=pointer]:
+              - /url: https://github.com/HarunRRayhan/content-machine/blob/main/docs/README.md
+        - list [ref=f4e115]:
+          - listitem [ref=f4e116]:
+            - button "CT Christine Terry" [ref=f4e117]:
+              - generic [ref=f4e118]: CT
+              - generic [ref=f4e120]: Christine Terry
+    - main [ref=f4e125]:
+      - generic [ref=f4e127]:
+        - button "Toggle sidebar" [ref=f4e128]
+        - navigation "breadcrumb" [ref=f4e130]:
+          - list [ref=f4e131]:
+            - listitem [ref=f4e132]:
+              - link "Dashboard" [disabled] [ref=f4e133]
+      - generic [ref=f4e134]:
+        - heading "Observability" [level=2] [ref=f4e136]
+        - paragraph [ref=f4e137]: How reliably content is reaching its platforms.
+        - tablist [ref=f4e138]:
+          - 'tab "Publish period: Today" [ref=f4e139] [cursor=pointer]': Today
+          - 'tab "Publish period: 7 days" [selected] [ref=f4e140] [cursor=pointer]': 7 days
+          - 'tab "Publish period: 30 days" [ref=f4e141] [cursor=pointer]': 30 days
+          - 'tab "Publish period: 90 days" [ref=f4e142] [cursor=pointer]': 90 days
+        - generic [ref=f4e143]:
+          - heading "Last 7 days" [level=3] [ref=f4e144]
+          - generic [ref=f4e145]:
+            - generic [ref=f4e146]:
+              - generic [ref=f4e147]: "3"
+              - generic [ref=f4e148]: Published
+            - generic [ref=f4e149]:
+              - generic [ref=f4e150]: "1"
+              - generic [ref=f4e151]: Failed
+            - generic [ref=f4e152]:
+              - generic [ref=f4e153]: "2"
+              - generic [ref=f4e154]: Retries
+            - generic [ref=f4e155]:
+              - generic [ref=f4e156]: "1"
+              - generic [ref=f4e157]: Lease expiries
+          - generic [ref=f4e158]:
+            - generic [ref=f4e159]: 75%
+            - 'img "Publish success rate: 75%" [ref=f4e160]'
+          - generic [ref=f4e163]:
+            - heading "Recent publish outcomes" [level=3] [ref=f4e165]
+            - list [ref=f4e166]:
+              - listitem [ref=f4e167]:
+                - generic [ref=f4e168]:
+                  - generic "P-917011" [ref=f4e169]
+                  - generic [ref=f4e170]:
+                    - generic "Fourth item whose final outcome was a failure after all retries were exhausted" [ref=f4e171]
+                    - generic [ref=f4e172]: post
+                  - generic [ref=f4e173]:
+                    - generic [ref=f4e174]: Failed
+                    - generic [ref=f4e175]: Sun 29 Nov, 16:50
+              - listitem [ref=f4e176]:
+                - generic [ref=f4e177]:
+                  - generic "P-639089" [ref=f4e178]
+                  - generic [ref=f4e179]:
+                    - generic "Third item that succeeded after a retry" [ref=f4e180]
+                    - generic [ref=f4e181]: post
+                  - generic [ref=f4e182]:
+                    - generic [ref=f4e183]: Succeeded
+                    - generic [ref=f4e184]: Sun 29 Nov, 16:50
+              - listitem [ref=f4e185]:
+                - generic [ref=f4e186]:
+                  - generic "P-340982" [ref=f4e187]
+                  - generic [ref=f4e188]:
+                    - generic "Second publish outcome with a reasonably descriptive title for the operator" [ref=f4e189]
+                    - generic [ref=f4e190]: post
+                  - generic [ref=f4e191]:
+                    - generic [ref=f4e192]: Succeeded
+                    - generic [ref=f4e193]: Sun 29 Nov, 16:50
+              - listitem [ref=f4e194]:
+                - generic [ref=f4e195]:
+                  - generic "P-453854" [ref=f4e196]
+                  - generic [ref=f4e197]:
+                    - generic "A deliberately very long post title that should be truncated to exactly one line in the outcomes list" [ref=f4e198]
+                    - generic [ref=f4e199]: post
+                  - generic [ref=f4e200]:
+                    - generic [ref=f4e201]: Succeeded
+                    - generic [ref=f4e202]: Sun 29 Nov, 16:50
+  - region "Notifications alt+T"

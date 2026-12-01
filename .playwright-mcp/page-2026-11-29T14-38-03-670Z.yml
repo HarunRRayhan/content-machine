@@ -1,0 +1,129 @@
+- generic [ref=f1e2]:
+  - generic [ref=f1e4]:
+    - generic [ref=f1e5]: Internal Server Error
+    - button "Copy as Markdown" [ref=f1e11] [cursor=pointer]
+  - generic [ref=f1e18]:
+    - generic [ref=f1e19]:
+      - heading "Illuminate\\Database\\QueryException" [level=1] [ref=f1e20]
+      - generic [ref=f1e21]: vendor\laravel\framework\src\Illuminate\Database\Connection.php:864
+      - paragraph [ref=f1e23]: "SQLSTATE[08006] [7] connection to server at \"127.0.0.1\", port 5544 failed: Connection refused (0x0000274D/10061) Is the server running on that host and accepting TCP/IP connections? (Connection: pgsql, Host: 127.0.0.1, Port: 5544, Database: testing, SQL: select * from \"sessions\" where \"id\" = 21RlFGOXKUP3TiP1V7WeY6pwkBHniNRXkEjJFLnC limit 1)"
+    - generic [ref=f1e24]:
+      - generic [ref=f1e25]:
+        - generic [ref=f1e26]:
+          - generic [ref=f1e27]: LARAVEL
+          - generic [ref=f1e28]: 13.40.0
+        - generic [ref=f1e29]:
+          - generic [ref=f1e30]: PHP
+          - generic [ref=f1e31]: 8.5.11
+      - generic [ref=f1e32]: UNHANDLED
+      - generic [ref=f1e36]: CODE 7
+    - generic [ref=f1e38]:
+      - generic [ref=f1e39]: "500"
+      - generic [ref=f1e43]: GET
+      - generic [ref=f1e47]: http://127.0.0.1:8000/dashboard/observability
+      - button [ref=f1e48] [cursor=pointer]
+  - generic [ref=f1e53]:
+    - generic [ref=f1e54]:
+      - generic [ref=f1e55]:
+        - heading "Exception trace" [level=3] [ref=f1e60]
+        - link "1 previous exception" [ref=f1e61] [cursor=pointer]:
+          - /url: "#previous-exceptions"
+      - generic [ref=f1e62]:
+        - generic [ref=f1e64] [cursor=pointer]:
+          - generic [ref=f1e69]: 56 vendor frames
+          - button [ref=f1e70]
+        - generic [ref=f1e75]:
+          - generic [ref=f1e76] [cursor=pointer]:
+            - generic [ref=f1e79]:
+              - code [ref=f1e83]:
+                - generic [ref=f1e84]: Illuminate\Foundation\Application->handleRequest()
+              - generic [ref=f1e85]: public\index.php:20
+            - button [ref=f1e88]
+          - code [ref=f1e97]:
+            - generic [ref=f1e98]: "15"
+            - generic [ref=f1e99]: 16// Bootstrap Laravel and handle the request...
+            - generic [ref=f1e100]: 17/** @var Application $app */
+            - generic [ref=f1e101]: 18$app = require_once __DIR__.'/../bootstrap/app.php';
+            - generic [ref=f1e102]: "19"
+            - generic [ref=f1e103]: 20$app->handleRequest(Request::capture());
+            - generic [ref=f1e104]: "21"
+        - generic [ref=f1e106] [cursor=pointer]:
+          - generic [ref=f1e111]: 1 vendor frame
+          - button [ref=f1e112]
+    - generic [ref=f1e117]:
+      - heading "Previous exception" [level=3] [ref=f1e123]
+      - generic [ref=f1e127] [cursor=pointer]:
+        - generic [ref=f1e128]:
+          - heading "PDOException" [level=4] [ref=f1e129]
+          - paragraph [ref=f1e130]: "SQLSTATE[08006] [7] connection to server at \"127.0.0.1\", port 5544 failed: Connection refused (0x0000274D/10061) Is the server running on that host and accepting TCP/IP connections?"
+        - button [ref=f1e131]
+    - generic [ref=f1e136]:
+      - heading "Queries" [level=3] [ref=f1e142]
+      - generic [ref=f1e143]: // No queries executed
+  - generic [ref=f1e146]:
+    - generic [ref=f1e147]:
+      - heading "Headers" [level=2] [ref=f1e148]
+      - generic [ref=f1e149]:
+        - generic [ref=f1e150]:
+          - generic [ref=f1e151]: host
+          - generic [ref=f1e153]: 127.0.0.1:8000
+        - generic [ref=f1e154]:
+          - generic [ref=f1e155]: connection
+          - generic [ref=f1e157]: keep-alive
+        - generic [ref=f1e158]:
+          - generic [ref=f1e159]: sec-ch-ua
+          - generic [ref=f1e161]: "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\""
+        - generic [ref=f1e162]:
+          - generic [ref=f1e163]: sec-ch-ua-mobile
+          - generic [ref=f1e165]: "?0"
+        - generic [ref=f1e166]:
+          - generic [ref=f1e167]: sec-ch-ua-platform
+          - generic [ref=f1e169]: "\"Windows\""
+        - generic [ref=f1e170]:
+          - generic [ref=f1e171]: upgrade-insecure-requests
+          - generic [ref=f1e173]: "1"
+        - generic [ref=f1e174]:
+          - generic [ref=f1e175]: user-agent
+          - generic [ref=f1e177]: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36
+        - generic [ref=f1e178]:
+          - generic [ref=f1e179]: accept
+          - generic [ref=f1e181]: text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7
+        - generic [ref=f1e182]:
+          - generic [ref=f1e183]: sec-fetch-site
+          - generic [ref=f1e185]: none
+        - generic [ref=f1e186]:
+          - generic [ref=f1e187]: sec-fetch-mode
+          - generic [ref=f1e189]: navigate
+        - generic [ref=f1e190]:
+          - generic [ref=f1e191]: sec-fetch-user
+          - generic [ref=f1e193]: "?1"
+        - generic [ref=f1e194]:
+          - generic [ref=f1e195]: sec-fetch-dest
+          - generic [ref=f1e197]: document
+        - generic [ref=f1e198]:
+          - generic [ref=f1e199]: accept-encoding
+          - generic [ref=f1e201]: gzip, deflate, br, zstd
+        - generic [ref=f1e202]:
+          - generic [ref=f1e203]: accept-language
+          - generic [ref=f1e205]: en-US,en;q=0.9
+        - generic [ref=f1e206]:
+          - generic [ref=f1e207]: cookie
+          - generic [ref=f1e209]: appearance=system
+    - generic [ref=f1e210]:
+      - heading "Body" [level=2] [ref=f1e211]
+      - generic [ref=f1e212]: // No request body
+    - generic [ref=f1e213]:
+      - heading "Routing" [level=2] [ref=f1e214]
+      - generic [ref=f1e215]:
+        - generic [ref=f1e216]:
+          - generic [ref=f1e217]: controller
+          - generic [ref=f1e219]: App\Http\Controllers\ObservabilityController@index
+        - generic [ref=f1e220]:
+          - generic [ref=f1e221]: route name
+          - generic [ref=f1e223]: dashboard.observability.index
+        - generic [ref=f1e224]:
+          - generic [ref=f1e225]: middleware
+          - generic [ref=f1e227]: web, auth, verified, App\Http\Middleware\SetCurrentWorkspace
+    - generic [ref=f1e228]:
+      - heading "Routing parameters" [level=2] [ref=f1e229]
+      - generic [ref=f1e230]: // No routing parameters

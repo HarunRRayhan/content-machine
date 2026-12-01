@@ -1,6 +1,9 @@
 {
   "workflow": {
-    "_auto_chain_active": false
+    "_auto_chain_active": false,
+    "use_worktrees": false,
+    "build_command": "npm run build",
+    "test_command": "php -d memory_limit=1G ./vendor/bin/pest"
   },
   "git": {
     "allow_default_branch_commits": true

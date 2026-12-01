@@ -13,6 +13,7 @@ use App\Support\Postsyncer\PostPublishPlanner;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
 use App\Support\Postsyncer\PublishState;
+use App\Support\Postsyncer\PublishWaitException;
 use App\Support\Postsyncer\VideoPublishPlanner;
 use App\Support\Socialreins\PostGroupPayloadBuilder;
 use App\Support\Socialreins\SocialreinsClientFactory;
@@ -58,7 +59,7 @@ class PublishToSocialreinsAction
     ) {}
 
     /** @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool, telegram_request_id?: int}  $options */
-    public function handle(Post|Video $subject, array $options = [], ?string $jobId = null): void
+    public function handle(Post|Video $subject, array $options = [], ?string $jobId = null, ?int $attempt = null): void
     {
         try {
             $subject = $this->claim($subject, $options);
@@ -118,6 +119,29 @@ class PublishToSocialreinsAction
                     $this->recordCheckpointEvent($subject, $row, $confirmed, $jobId);
                 }
             }
+        } catch (PublishWaitException $exception) {
+            // D-09/D-14: the signed webhook stays the settlement authority. A
+            // bounded fallback wait is handed back to the SAME job with one
+            // correlated retry event; no results are assigned here.
+            $progress = $subject->publish_progress;
+            $this->recorder->record(new PublishEventData(
+                workspaceId: $subject->workspace_id,
+                publishableType: $subject::class,
+                publishableId: (int) $subject->getKey(),
+                stage: 'retry',
+                jobId: $jobId,
+                operationId: $this->eventOperationId($progress),
+                runToken: is_array($progress) && is_string($progress['run_token'] ?? null)
+                    ? $progress['run_token']
+                    : null,
+                payload: [
+                    'reason' => class_basename($exception),
+                    'attempt' => $attempt,
+                    'delay_seconds' => $exception->delaySeconds,
+                ],
+            ));
+
+            throw $exception;
         } catch (SocialreinsException|PostsyncerException|InvalidArgumentException $exception) {
             $this->markFailed($subject, $exception->getMessage(), $jobId);
 

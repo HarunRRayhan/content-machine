@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Actions\Socialreins\PublishToSocialreinsAction;
 use App\Models\Post;
 use App\Models\Video;
+use App\Support\Postsyncer\PublishWaitException;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -29,7 +30,13 @@ class PublishSocialreinsJob implements ShouldQueue
 
     public int $timeout = self::TIMEOUT_SECONDS;
 
-    public int $tries = 1;
+    // A bounded fallback for a missed webhook gets a small release allowance.
+    // Delays are whole seconds from the same floored helper the SocialReins
+    // client uses; they are not a replacement for webhook-first settlement.
+    public int $tries = 6;
+
+    /** @var list<int> */
+    public array $backoff = [30, 30, 30, 30, 30];
 
     /** @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool, telegram_request_id?: int}  $options */
     public function __construct(
@@ -51,12 +58,21 @@ class PublishSocialreinsJob implements ShouldQueue
         ];
     }
 
-    public function handle(PublishToSocialreinsAction $action): void
+    public function handle(PublishToSocialreinsAction $action, ?int $attempt = null): void
     {
         // Publish-event correlation (OBS-01). Null when this job instance was
         // constructed/handled outside a queue worker (direct tests, sync
         // dispatch fallbacks) — events stay queryable via operation ids.
-        $action->handle($this->subject, $this->options, $this->job?->uuid());
+        $attempt ??= $this->job?->attempts();
+
+        try {
+            $action->handle($this->subject, $this->options, $this->job?->uuid(), $attempt);
+        } catch (PublishWaitException $exception) {
+            // D-09/D-14: webhook-first settlement stays authoritative. A bounded
+            // fallback wait re-releases the SAME job with the provider delay;
+            // there is no second group, no results assignment and no client sleep.
+            $this->release($exception->delaySeconds);
+        }
     }
 
     public function failed(?Throwable $exception): void

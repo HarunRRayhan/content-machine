@@ -1,0 +1,135 @@
+- generic [ref=f1e2]:
+  - generic [ref=f1e43]:
+    - generic [ref=f1e47]:
+      - list [ref=f1e49]:
+        - listitem [ref=f1e50]:
+          - link "Content Machine" [ref=f1e51] [cursor=pointer]:
+            - /url: /dashboard
+      - generic [ref=f1e59]:
+        - generic [ref=f1e60]: Platform
+        - list [ref=f1e61]:
+          - listitem [ref=f1e62]:
+            - link "Dashboard" [ref=f1e63] [cursor=pointer]:
+              - /url: /dashboard
+          - listitem [ref=f1e70]:
+            - link "Observability" [ref=f1e71] [cursor=pointer]:
+              - /url: /dashboard/observability
+          - listitem [ref=f1e75]:
+            - link "Scratch Pad" [ref=f1e76] [cursor=pointer]:
+              - /url: /scratchpad
+          - listitem [ref=f1e81]:
+            - link "Posts" [ref=f1e82] [cursor=pointer]:
+              - /url: /posts
+          - listitem [ref=f1e88]:
+            - button "Videos" [ref=f1e89]
+          - listitem [ref=f1e98]:
+            - link "Calendar" [ref=f1e99] [cursor=pointer]:
+              - /url: /calendar
+          - listitem [ref=f1e104]:
+            - button "Media" [ref=f1e105]
+          - listitem [ref=f1e114]:
+            - link "Team" [ref=f1e115] [cursor=pointer]:
+              - /url: /dashboard/team
+          - listitem [ref=f1e122]:
+            - link "API access" [ref=f1e123] [cursor=pointer]:
+              - /url: /dashboard/team/api-tokens
+          - listitem [ref=f1e130]:
+            - button "Settings" [ref=f1e131]
+      - generic [ref=f1e138]:
+        - list [ref=f1e141]:
+          - listitem [ref=f1e142]:
+            - link "Repository" [ref=f1e143] [cursor=pointer]:
+              - /url: https://github.com/HarunRRayhan/content-machine
+          - listitem [ref=f1e150]:
+            - link "Documentation" [ref=f1e151] [cursor=pointer]:
+              - /url: https://github.com/HarunRRayhan/content-machine/blob/main/docs/README.md
+        - list [ref=f1e155]:
+          - listitem [ref=f1e156]:
+            - button "CT Christine Terry" [ref=f1e157]:
+              - generic [ref=f1e158]: CT
+              - generic [ref=f1e160]: Christine Terry
+    - main [ref=f1e165]:
+      - generic [ref=f1e167]:
+        - button "Toggle sidebar" [ref=f1e168]
+        - navigation "breadcrumb" [ref=f1e170]:
+          - list [ref=f1e171]:
+            - listitem [ref=f1e172]:
+              - link "Dashboard" [disabled] [ref=f1e173]
+      - generic [ref=f1e174]:
+        - heading "Dashboard" [level=2] [ref=f1e176]
+        - paragraph [ref=f1e177]: What is in the pipeline, and what is coming up.
+        - generic [ref=f1e178]:
+          - generic [ref=f1e179]:
+            - link "Publish health" [ref=f1e180] [cursor=pointer]:
+              - /url: /dashboard/observability
+            - generic [ref=f1e181]:
+              - link "— Success rate · 7d" [ref=f1e182] [cursor=pointer]:
+                - /url: /dashboard/observability
+                - generic [ref=f1e183]: —
+                - generic [ref=f1e184]: Success rate · 7d
+              - link "0 Failed · 7d" [ref=f1e185] [cursor=pointer]:
+                - /url: /dashboard/observability
+                - generic [ref=f1e186]: "0"
+                - generic [ref=f1e187]: Failed · 7d
+              - link "0 Retried · 7d" [ref=f1e188] [cursor=pointer]:
+                - /url: /dashboard/observability
+                - generic [ref=f1e189]: "0"
+                - generic [ref=f1e190]: Retried · 7d
+          - generic [ref=f1e191]:
+            - link "Scratch Pad" [ref=f1e192] [cursor=pointer]:
+              - /url: /scratchpad
+            - generic [ref=f1e193]:
+              - link "0 Untriaged" [ref=f1e194] [cursor=pointer]:
+                - /url: /scratchpad
+                - generic [ref=f1e195]: "0"
+                - generic [ref=f1e196]: Untriaged
+              - generic [ref=f1e197]:
+                - generic [ref=f1e198]: "0"
+                - generic [ref=f1e199]: Total
+          - generic [ref=f1e200]:
+            - link "Videos" [ref=f1e201] [cursor=pointer]:
+              - /url: /videos
+            - generic [ref=f1e202]:
+              - link "0 Total" [ref=f1e203] [cursor=pointer]:
+                - /url: /videos
+                - generic [ref=f1e204]: "0"
+                - generic [ref=f1e205]: Total
+              - link "0 Published" [ref=f1e206] [cursor=pointer]:
+                - /url: /videos?status=posted
+                - generic [ref=f1e207]: "0"
+                - generic [ref=f1e208]: Published
+              - link "0 Recorded" [ref=f1e209] [cursor=pointer]:
+                - /url: /videos?status=recorded
+                - generic [ref=f1e210]: "0"
+                - generic [ref=f1e211]: Recorded
+              - link "0 Scheduled" [ref=f1e212] [cursor=pointer]:
+                - /url: /videos?status=scheduled
+                - generic [ref=f1e213]: "0"
+                - generic [ref=f1e214]: Scheduled
+          - generic [ref=f1e215]:
+            - link "Posts" [ref=f1e216] [cursor=pointer]:
+              - /url: /posts
+            - generic [ref=f1e217]:
+              - link "0 Draft" [ref=f1e218] [cursor=pointer]:
+                - /url: /posts?status=draft
+                - generic [ref=f1e219]: "0"
+                - generic [ref=f1e220]: Draft
+              - link "0 Scheduled" [ref=f1e221] [cursor=pointer]:
+                - /url: /posts?status=scheduled
+                - generic [ref=f1e222]: "0"
+                - generic [ref=f1e223]: Scheduled
+              - link "0 Posted" [ref=f1e224] [cursor=pointer]:
+                - /url: /posts?status=posted
+                - generic [ref=f1e225]: "0"
+                - generic [ref=f1e226]: Posted
+              - link "0 Ideas" [ref=f1e227] [cursor=pointer]:
+                - /url: /posts?status=ideation
+                - generic [ref=f1e228]: "0"
+                - generic [ref=f1e229]: Ideas
+        - generic [ref=f1e230]:
+          - generic [ref=f1e231]:
+            - heading "Coming up" [level=3] [ref=f1e232]
+            - link "Open calendar" [ref=f1e233] [cursor=pointer]:
+              - /url: /calendar
+          - paragraph [ref=f1e234]: Nothing scheduled in the next two weeks.
+  - region "Notifications alt+T"

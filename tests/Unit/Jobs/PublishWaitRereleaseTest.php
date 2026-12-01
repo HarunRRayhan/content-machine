@@ -4,12 +4,15 @@ namespace Tests\Unit\Jobs;
 
 use App\Actions\Postsyncer\PublishPostAction;
 use App\Actions\Postsyncer\PublishVideoAction;
+use App\Actions\Socialreins\PublishToSocialreinsAction;
 use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Jobs\PublishPostJob;
+use App\Jobs\PublishSocialreinsJob;
 use App\Jobs\PublishVideoJob;
 use App\Models\Post;
 use App\Models\PublishEvent;
+use App\Models\SocialreinsGroup;
 use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
@@ -20,6 +23,10 @@ use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishState;
 use App\Support\Postsyncer\PublishWaitException;
 use App\Support\Postsyncer\VideoPublishPlanner;
+use App\Support\Socialreins\SocialreinsClient;
+use App\Support\Socialreins\SocialreinsConfig;
+use App\Support\Socialreins\SocialreinsException;
+use App\Support\Socialreins\SocialreinsResults;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
@@ -29,6 +36,7 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Sleep;
 use Mockery;
 use Tests\Concerns\FakesPublishChannel;
+use Tests\Support\FakesPublicDns;
 use Tests\TestCase;
 
 /**
@@ -38,6 +46,7 @@ use Tests\TestCase;
  */
 class PublishWaitRereleaseTest extends TestCase
 {
+    use FakesPublicDns;
     use FakesPublishChannel;
     use RefreshDatabase;
 
@@ -500,5 +509,170 @@ class PublishWaitRereleaseTest extends TestCase
         $this->assertFalse(Schema::hasColumn('videos', 'publish_claimed_at'));
         $this->assertFalse(Schema::hasColumn('videos', 'publish_lease_id'));
         $this->assertNull($row->lease_token);
+    }
+
+    private function socialreinsClient(
+        Workspace $workspace,
+        ?PublishEventRecorder $recorder = null,
+        ?int $waitSeconds = null,
+    ): SocialreinsClient {
+        SocialreinsConfig::write($workspace, [
+            'base_url' => 'https://brain.test/v1',
+            'default_language' => 'english',
+            'languages' => [
+                'english' => [
+                    'set_id' => '11111111-1111-4111-8111-111111111111',
+                    'token' => 'sr_set_live_english',
+                ],
+            ],
+        ]);
+
+        return new SocialreinsClient(
+            SocialreinsConfig::fromWorkspace($workspace->refresh()),
+            'english',
+            $recorder,
+            $workspace->id,
+            $waitSeconds,
+        );
+    }
+
+    /**
+     * SocialReins bucket exhaustion surfaces the same narrow wait as PostSyncer
+     * on the publish path, with no worker sleep, no results write and no token
+     * leak. The zero-wait sync class keeps its retryable exception contract.
+     */
+    public function test_socialreins_bucket_wait_surfaces_without_sleep(): void
+    {
+        Sleep::fake();
+        Http::fake();
+        $workspace = Workspace::factory()->create();
+        $client = $this->socialreinsClient($workspace, new PublishEventRecorder);
+
+        for ($slot = 0; $slot < SocialreinsClient::PUBLISH_BUCKET_LIMIT; $slot++) {
+            $client->reserveBucketSlot();
+        }
+
+        try {
+            $client->createGroup('key-1', '{"x":1}');
+            $this->fail('A spent SocialReins publish bucket must surface a retryable wait.');
+        } catch (PublishWaitException $exception) {
+            $this->assertSame('bucket_exhausted', $exception->reason);
+            $this->assertGreaterThanOrEqual(1, $exception->delaySeconds);
+        }
+
+        Sleep::assertSleptTimes(0);
+        Http::assertNothingSent();
+        $this->assertSame(0, SocialreinsGroup::query()->count());
+        $events = PublishEvent::query()->where('stage', 'provider_http')->get();
+        $this->assertCount(1, $events);
+        $this->assertStringNotContainsString(
+            'sr_set_live_english',
+            (string) json_encode($events->toArray()),
+        );
+
+        // The sync discriminator (0) still stops with its original exception.
+        $sync = $this->socialreinsClient($workspace, new PublishEventRecorder, 0);
+        for ($slot = 0; $slot < SocialreinsClient::SYNC_BUCKET_LIMIT; $slot++) {
+            $sync->reserveBucketSlot();
+        }
+
+        try {
+            $sync->createGroup('key-2', '{"x":1}');
+            $this->fail('A spent SocialReins sync bucket must stay zero-wait.');
+        } catch (SocialreinsException $exception) {
+            $this->assertSame(429, $exception->status);
+            $this->assertSame('rate_limit_bucket_exhausted', $exception->errorCode);
+        }
+    }
+
+    /**
+     * A bounded fallback merges its older polled snapshot through the same
+     * monotonic mutateResults() precedence as the signed webhook, so a late
+     * poll can never overwrite a newer webhook settlement or create a second
+     * public group.
+     */
+    public function test_socialreins_fallback_does_not_overwrite_webhook(): void
+    {
+        Sleep::fake();
+        $workspace = Workspace::factory()->create();
+        $this->socialreinsClient($workspace);
+        $post = Post::factory()->for($workspace)->create([
+            'status' => 'scheduled',
+            'publish_state' => 'running',
+        ]);
+
+        $group = SocialreinsGroup::query()->create([
+            'workspace_id' => $workspace->id,
+            'subject_type' => 'post',
+            'subject_id' => $post->getKey(),
+            'language' => 'english',
+            'sequence' => 1,
+            'idempotency_key' => 'cm:ws'.$workspace->id.':wait:1',
+            'state' => SocialreinsGroup::CREATED,
+            'request' => '{"x":1}',
+            'group_id' => '33333333-3333-4333-8333-333333333333',
+            'expected_targets' => 1,
+            'results' => [
+                'p1' => SocialreinsResults::fromBrainPost([
+                    'id' => 'p1',
+                    'platform' => 'facebook',
+                    'status' => 'publishing',
+                    'targets' => [['id' => 't1', 'status' => 'publishing']],
+                ], 1_000),
+            ],
+        ]);
+
+        // Signed webhook settles the target later (time 2000) through the same
+        // withTargetEvent() precedence the authoritative webhook action uses.
+        $group->mutateResults(fn (array $results): array => SocialreinsResults::withTargetEvent(
+            $results,
+            ['post_id' => 'p1', 'target_id' => 't1', 'platform' => 'facebook', 'status' => 'published'],
+            2_000,
+        ) ?? $results);
+
+        // The fallback fetched an older snapshot (time 1000) before the webhook
+        // landed but merges it after: monotonic rank keeps the webhook result.
+        $older = SocialreinsResults::fromBrainPost([
+            'id' => 'p1',
+            'platform' => 'facebook',
+            'status' => 'queued',
+            'targets' => [['id' => 't1', 'status' => 'publishing']],
+        ], 1_000);
+        $group->mutateResults(function (array $results) use ($older): array {
+            $results['p1'] = SocialreinsResults::mergePost($results['p1'] ?? $older, $older);
+
+            return $results;
+        });
+
+        $this->assertSame('published', $group->fresh()->results['p1']['targets']['t1']['status']);
+        $this->assertSame(1, SocialreinsGroup::query()->count());
+        $this->assertSame('running', $post->fresh()->publish_state);
+        Sleep::assertSleptTimes(0);
+    }
+
+    /**
+     * The job hands the worker attempt through the unchanged contract and lets
+     * the SAME job re-release with the provider delay when a wait surfaces.
+     */
+    public function test_socialreins_job_passes_attempt_and_releases_wait(): void
+    {
+        $post = Post::factory()->create();
+        $action = Mockery::mock(PublishToSocialreinsAction::class);
+        $action->shouldReceive('handle')->once()
+            ->with($post, [], 'job-socialreins-1', 4)
+            ->andThrow(new PublishWaitException(delaySeconds: 30));
+
+        $queueJob = Mockery::mock(Job::class);
+        $queueJob->shouldReceive('release')->once()->with(30);
+        $queueJob->shouldReceive('uuid')->andReturn('job-socialreins-1');
+        $queueJob->shouldReceive('attempts')->andReturn(4);
+
+        $job = new PublishSocialreinsJob($post, []);
+        $job->setJob($queueJob);
+        $job->handle($action);
+
+        $this->assertSame(6, $job->tries);
+        $this->assertCount(1, $job->middleware());
+        $this->assertSame(1020, PublishSocialreinsJob::LEASE_SECONDS);
     }
 }

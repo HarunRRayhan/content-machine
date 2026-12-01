@@ -5,6 +5,7 @@ namespace App\Support\Socialreins;
 use App\Contracts\SocialreinsClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Support\Observability\PublishEventRecorder;
+use App\Support\Postsyncer\PublishWaitException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
@@ -257,11 +258,22 @@ class SocialreinsClient implements SocialreinsClientContract
             $delay = $this->bucketRetryAfterSeconds();
             $this->recordProviderHttp($path, 429, $delay);
 
-            throw new SocialreinsException(
-                'SocialReins rate limit reached for this job class. Retry after '.$delay.' seconds.',
-                429,
-                'rate_limit_bucket_exhausted',
-                retryAfter: $delay,
+            // The sync class (zero wait budget) keeps its retryable exception
+            // contract; only a publish client surfaces the narrow wait that the
+            // SAME job re-releases with this delay (D-14/T-3-11).
+            if ($this->rateLimitWaitSeconds === 0) {
+                throw new SocialreinsException(
+                    'SocialReins rate limit reached for this job class. Retry after '.$delay.' seconds.',
+                    429,
+                    'rate_limit_bucket_exhausted',
+                    retryAfter: $delay,
+                );
+            }
+
+            throw new PublishWaitException(
+                'SocialReins rate limit reached for this job class.',
+                delaySeconds: $delay,
+                reason: 'bucket_exhausted',
             );
         }
 
@@ -286,6 +298,20 @@ class SocialreinsClient implements SocialreinsClientContract
 
         // D-04: every non-2xx HTTP outcome (5xx, 429, 4xx) is a first-class event.
         $this->recordProviderHttp($path, $response->status(), null);
+
+        // D-08/D-14: a publish 429 is a narrow wait, not a publish outcome. The
+        // SAME job re-releases with the provider delay; the sync class stays
+        // zero-wait. No worker sleeps in the client and no results are assigned.
+        if ($response->status() === 429 && $this->rateLimitWaitSeconds !== 0) {
+            $header = $response->header('Retry-After');
+            $delay = $this->retryDelaySecondsFor(is_numeric($header) ? (int) $header : null);
+
+            throw new PublishWaitException(
+                'SocialReins asked this publish to wait.',
+                delaySeconds: $delay,
+                reason: 'provider_throttle',
+            );
+        }
 
         $code = $response->json('error');
         $detail = $response->json('message');
