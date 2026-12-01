@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 03
 current_phase_name: Publish Progress & Throughput
 status: executing
-stopped_at: Completed 03-04-PLAN.md
-last_updated: "2026-11-30T15:19:44.286Z"
+stopped_at: Completed 03-06-PLAN.md
+last_updated: "2026-12-01T19:31:13.103Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 03 execution started
-state_head: 3593332523765d73310403f9abe13930d8326a26
+state_head: 67556666ad8ab3e199f21095223c92ca7c5fc33b
 progress:
   total_phases: 11
   completed_phases: 2
   total_plans: 20
-  completed_plans: 17
+  completed_plans: 18
   percent: 18
 ---
 
@@ -41,7 +41,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 03 (Publish Progress & Throughput) — EXECUTING
-Plan: 5 of 7
+Plan: 6 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 03 execution started
 
@@ -79,6 +79,7 @@ Progress: [█░░░░░░░░░] 9%
 | Phase 03 P02 | 13min | 3 tasks | 7 files |
 | Phase 03-publish-progress-throughput P03 | 24min | 2 tasks | 11 files |
 | Phase 03 P04 | 9min | 2 tasks | 7 files |
+| Phase 03 P06 | 26h wall-clock (quota-interrupted); <1h active | 2 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -117,6 +118,8 @@ Recent decisions affecting current work:
 - [Phase 03]: Per-group child identity is subject + slot + sequence + run token; PublishState::completeGroupCheckpoint hash_equals-checks run and lease tokens before mutating only that slot row (D-20, T-3-09).
 - [Phase 03]: Aggregation derives all-children-settled from workspace-scoped publish_groups rows via allPlannedGroupsCompleted; no last-child counter, trigger or observer, and no partial state (D-17/D-18).
 - [Phase 03]: Fan-out is opt-in: PublishPostJob::fanOut defaults to false so in-flight serialized jobs keep the legacy synchronous path; only new enqueues pass fanOut true (D-04).
+- [Phase 03]: Video bounded wait mirrors the 03-03 PostSyncer seam with tries=20, unchanged [10,60,300] backoff and no lease writes; the 12-poll row-backed cap governs (D-10/D-20).
+- [Phase 03]: SocialReins stays webhook-first through the unchanged signed ApplySocialreinsWebhookAction; a bounded 429 poll fallback merges through SocialreinsResults::mutateResults() so a stale snapshot cannot overwrite a newer webhook (D-09).
 
 ### Pending Todos
 
@@ -138,6 +141,6 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T15:19:33.520Z
-Stopped at: Completed 03-04-PLAN.md
+Last session: 2026-12-01T19:31:12.432Z
+Stopped at: Completed 03-06-PLAN.md
 Resume file: None

@@ -152,7 +152,7 @@ Each task was committed atomically:
 1. **Task 1: End-to-end video bounded wait** - `2f3ea91` (feat — video Action/job wait catch, tries=20, video tracer + cap tests)
 2. **Task 2: SocialReins webhook-first bounded 429 fallback** - `56da1ed` (feat — client wait surface, job attempt pass-through, bucket/no-sleep + webhook-precedence tests)
 
-**Plan metadata:** `TBD` (docs commit with SUMMARY.md, STATE.md, ROADMAP.md)
+**Plan metadata:** `6755666` (docs: complete plan; tracking updates follow in `docs(03-06): update tracking for plan completion`)
 
 _Task 2 was a TDD task; its production behavior and tests were committed together in the interrupted run before the quota pause._
 
