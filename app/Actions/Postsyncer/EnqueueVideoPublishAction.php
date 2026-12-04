@@ -128,7 +128,17 @@ class EnqueueVideoPublishAction
             // The database queue uses the same connection as this transaction.
             // Insert the job atomically with the queued checkpoint so a queue
             // write failure rolls the record back instead of leaving it stuck.
-            $this->dispatchJob($lockedVideo, $filtered, $runToken);
+            // D-04/D-16: only NEW publishes opt into fan-out. A split publish
+            // still needs PublishVideoAction::handle()'s synchronous
+            // finalizeSuccess() to hand the covered platforms to SocialReins;
+            // fanOut() dispatches children and cannot finalize (D-17). Jobs
+            // already serialized on the queue have no flag and stay legacy.
+            $this->dispatchJob(
+                $lockedVideo,
+                $filtered,
+                $runToken,
+                fanOut: $split === null && ! is_array($progress['split'] ?? null),
+            );
 
             return $lockedVideo;
         });
@@ -160,9 +170,13 @@ class EnqueueVideoPublishAction
      *
      * @param  array<string, mixed>  $options
      */
-    private function dispatchJob(Video $video, array $options, string $runToken): void
-    {
-        $job = new PublishVideoJob($video, $options, $runToken);
+    private function dispatchJob(
+        Video $video,
+        array $options,
+        string $runToken,
+        bool $fanOut = true,
+    ): void {
+        $job = new PublishVideoJob($video, $options, $runToken, fanOut: $fanOut);
 
         try {
             $pending = dispatch($job)->beforeCommit();

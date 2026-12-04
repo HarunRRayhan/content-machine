@@ -2,8 +2,11 @@
 
 namespace Tests\Unit\Actions\Postsyncer;
 
+use App\Actions\Postsyncer\EnqueueVideoPublishAction;
+use App\Actions\Postsyncer\PublishPostAction;
 use App\Actions\Postsyncer\PublishVideoAction;
 use App\Data\Postsyncer\PublishGroupData;
+use App\Jobs\PublishPostGroupJob;
 use App\Jobs\PublishVideoGroupJob;
 use App\Jobs\PublishVideoJob;
 use App\Models\PublishEvent;
@@ -18,6 +21,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
+use ReflectionClass;
 use ReflectionMethod;
 use Tests\Concerns\FakesPublishChannel;
 use Tests\TestCase;
@@ -239,5 +243,88 @@ class PublishVideoFanoutTest extends TestCase
             ['planner', 'recorder', 'postsyncerClient'],
             array_map(static fn ($parameter): string => $parameter->getName(), $constructor->getParameters()),
         );
+    }
+
+    public function test_new_video_enqueue_dispatches_fanout_job(): void
+    {
+        Queue::fake();
+
+        $workspace = Workspace::factory()->create();
+        PostsyncerConfig::write($workspace, [
+            'publish_enabled' => true,
+            'video_publish_enabled' => true,
+            'api_key' => 'test-api-key',
+            'default_language' => 'bangla',
+            'languages' => [
+                'bangla' => ['workspace_id' => '15211', 'platforms' => []],
+            ],
+        ]);
+        $video = Video::factory()->for($workspace)->create([
+            'status' => 'recorded',
+        ]);
+
+        (new EnqueueVideoPublishAction)->handle($video, $workspace, [
+            'platforms' => ['facebook'],
+            'confirm_ask' => false,
+        ]);
+
+        Queue::assertPushed(PublishVideoJob::class, function (PublishVideoJob $job): bool {
+            return $job->fanOut === true && $job->runToken !== null;
+        });
+    }
+
+    public function test_video_fanout_matches_post_shape(): void
+    {
+        // Both paths hand the same typed DTO to a child that never finalizes
+        // the subject; only the parent writes publish_state (D-16/D-17).
+        foreach ([
+            [PublishVideoGroupJob::class, 'app/Jobs/PublishVideoGroupJob.php'],
+            [PublishPostGroupJob::class, 'app/Jobs/PublishPostGroupJob.php'],
+        ] as [$childClass, $path]) {
+            $constructor = new ReflectionMethod($childClass, '__construct');
+            $groupParams = array_values(array_filter(
+                $constructor->getParameters(),
+                static fn ($parameter): bool => $parameter->getName() === 'group',
+            ));
+            $this->assertCount(1, $groupParams);
+            $this->assertSame(PublishGroupData::class, (string) $groupParams[0]->getType());
+
+            $source = (string) file_get_contents(base_path($path));
+            $this->assertStringNotContainsString('finalizeSuccess', $source);
+            $this->assertStringContainsString('handleGroup', $source);
+        }
+
+        // Both parents expose the same trio and share the same order-
+        // independent aggregation predicate over completed group rows.
+        foreach ([PublishVideoAction::class, PublishPostAction::class] as $actionClass) {
+            $methods = array_map(
+                static fn ($method): string => $method->getName(),
+                (new ReflectionClass($actionClass))->getMethods(ReflectionMethod::IS_PUBLIC),
+            );
+            foreach (['fanOut', 'handleGroup', 'aggregate'] as $method) {
+                $this->assertContains($method, $methods);
+            }
+
+            $instance = $actionClass === PublishVideoAction::class
+                ? $this->action
+                : (new ReflectionClass($actionClass))->newInstanceWithoutConstructor();
+
+            $predicate = new ReflectionMethod($actionClass, 'allPlannedGroupsCompleted');
+            $pending = [
+                'planned_groups' => [
+                    ['index' => 0, 'group_key' => 'slot-0'],
+                    ['index' => 1, 'group_key' => 'slot-1'],
+                ],
+                'completed_groups' => [
+                    ['index' => 1, 'group_key' => 'slot-1', 'post_id' => '2'],
+                ],
+                'current' => null,
+            ];
+            $settled = $pending;
+            $settled['completed_groups'][] = ['index' => 0, 'group_key' => 'slot-0', 'post_id' => '1'];
+
+            $this->assertFalse($predicate->invoke($instance, $pending));
+            $this->assertTrue($predicate->invoke($instance, $settled));
+        }
     }
 }
