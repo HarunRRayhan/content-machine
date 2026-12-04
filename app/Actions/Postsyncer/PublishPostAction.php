@@ -798,67 +798,120 @@ class PublishPostAction
             return;
         }
 
-        $rows = DB::table('publish_groups')
-            ->where('workspace_id', (int) $post->workspace_id)
-            ->where('subject_type', 'post')
-            ->where('subject_id', (int) $post->getKey())
-            ->where('provider', 'postsyncer')
-            ->where('run_token', $runToken)
-            ->orderBy('slot')
-            ->get();
+        // D-17/T-3-10: one locked snapshot of EVERY sibling row decides the
+        // outcome. The parent is the only writer of the public final state;
+        // no child, atomic counter or observer contributes a partial state.
+        $aggregated = DB::transaction(function () use (
+            $post, $progress, $options, $runToken, $leaseId,
+        ): array {
+            $rows = DB::table('publish_groups')
+                ->where('workspace_id', (int) $post->workspace_id)
+                ->where('subject_type', 'post')
+                ->where('subject_id', (int) $post->getKey())
+                ->where('provider', 'postsyncer')
+                ->where('run_token', $runToken)
+                ->orderBy('slot')
+                ->lockForUpdate()
+                ->get();
 
-        $rowsCompleted = [];
-        foreach ($rows as $row) {
-            // D-18: an unfinished, failed or uncertain row can never flip the
-            // subject. There is no `partial` state to fall back to.
-            if ($row->state !== 'succeeded') {
-                return;
+            $rowsCompleted = [];
+            $blockedReason = null;
+            foreach ($rows as $row) {
+                // D-18: an unfinished, failed or uncertain row can never flip
+                // the subject. There is no `partial` state to fall back to.
+                if ($row->state !== 'succeeded') {
+                    $blockedReason = 'group_not_succeeded:'.(string) $row->state;
+                    break;
+                }
+
+                $payload = json_decode((string) $row->request, true);
+                if (! is_array($payload)) {
+                    $blockedReason = 'group_payload_invalid';
+                    break;
+                }
+
+                $rowsCompleted[] = $payload;
             }
 
-            $payload = json_decode((string) $row->request, true);
-            if (! is_array($payload)) {
-                return;
+            $plannedGroups = $progress['planned_groups'] ?? [];
+            $plannedGroups = is_array($plannedGroups) ? $plannedGroups : [];
+
+            // Zero planned groups is a boundary, not a failure: no child was
+            // dispatched, so there is nothing to finalize or report.
+            if ($rows->isEmpty() && $plannedGroups === []) {
+                return ['finalized' => false, 'reason' => null];
             }
 
-            $rowsCompleted[] = $payload;
-        }
+            if ($rows->isEmpty()) {
+                $blockedReason ??= 'groups_missing';
+            }
 
-        if ($rows->isEmpty()) {
-            return;
-        }
+            if ($blockedReason === null) {
+                $derived = $progress;
+                $derived['planned_groups'] = $plannedGroups;
+                $derived['completed_groups'] = $rowsCompleted;
+                $derived['current'] = null;
 
-        $derived = $progress;
-        $derived['planned_groups'] = $progress['planned_groups'] ?? [];
-        $derived['completed_groups'] = $rowsCompleted;
-        $derived['current'] = null;
+                if (! $this->allPlannedGroupsCompleted($derived)) {
+                    $blockedReason = 'planned_groups_incomplete';
+                }
+            }
 
-        if (! $this->allPlannedGroupsCompleted($derived)) {
-            return;
-        }
+            if ($blockedReason !== null) {
+                return ['finalized' => false, 'reason' => $blockedReason];
+            }
 
-        $completedGroups = $this->completedGroups($progress);
-        $publishedGroups = array_map(
-            fn (array $completed): array => $this->publicGroup($completed),
-            $completedGroups,
-        );
-        $publishedGroups = array_merge($publishedGroups, $this->supplementalGroups($progress));
+            // Derive the public groups from the LOCKED rows, not the JSON
+            // mirror: which child settled last must not change the outcome.
+            $progress['state'] = 'succeeded';
+            $progress['completed_groups'] = $rowsCompleted;
+            $progress['current'] = null;
 
-        $progress['state'] = 'succeeded';
-        $progress['completed_groups'] = $completedGroups;
-        $progress['current'] = null;
-
-        $finalized = $this->finalizeSuccess(
-            $post,
-            $publishedGroups,
-            $progress,
-            $options,
-            $leaseId,
-        );
-
-        if (! $finalized) {
-            throw new PostsyncerException(
-                'The publish could not be finalized because its approval or cancellation state changed.'
+            $publishedGroups = array_map(
+                fn (array $completed): array => $this->publicGroup($completed),
+                $rowsCompleted,
             );
+            $publishedGroups = array_merge($publishedGroups, $this->supplementalGroups($progress));
+
+            $finalized = $this->finalizeSuccess(
+                $post,
+                $publishedGroups,
+                $progress,
+                $options,
+                $leaseId,
+            );
+
+            if (! $finalized) {
+                throw new PostsyncerException(
+                    'The publish could not be finalized because its approval or cancellation state changed.'
+                );
+            }
+
+            return ['finalized' => true, 'reason' => null];
+        });
+
+        // D-07/D-18: the recorder runs ONLY after the transaction returned. A
+        // blocked sibling emits exactly one correlated outcome event and never
+        // flips the public state; successful rows stay private in the table.
+        if (! $aggregated['finalized']) {
+            if ($aggregated['reason'] !== null) {
+                $this->recorder->record(new PublishEventData(
+                    workspaceId: $post->workspace_id,
+                    publishableType: $post::class,
+                    publishableId: (int) $post->getKey(),
+                    stage: 'outcome',
+                    jobId: $jobId,
+                    operationId: $this->eventOperationId($progress, $operationId),
+                    runToken: $runToken,
+                    provider: 'postsyncer',
+                    payload: [
+                        'outcome' => 'not_succeeded',
+                        'reason' => $aggregated['reason'],
+                    ],
+                ));
+            }
+
+            return;
         }
 
         $this->recorder->record(PublishEventData::finalize(

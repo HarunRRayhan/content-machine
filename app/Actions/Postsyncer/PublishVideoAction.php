@@ -749,93 +749,144 @@ class PublishVideoAction
             return;
         }
 
-        $rows = DB::table('publish_groups')
-            ->where('workspace_id', (int) $video->workspace_id)
-            ->where('subject_type', 'video')
-            ->where('subject_id', (int) $video->getKey())
-            ->where('provider', 'postsyncer')
-            ->where('run_token', $runToken)
-            ->orderBy('slot')
-            ->get();
+        // D-17/T-3-10: one locked snapshot of EVERY sibling row decides the
+        // outcome. Video has no subject lease, but the parent is still the sole
+        // final-state writer; no child or counter can emit a partial state.
+        $aggregated = DB::transaction(function () use (
+            $video, $progress, $options, $runToken,
+        ): array {
+            $rows = DB::table('publish_groups')
+                ->where('workspace_id', (int) $video->workspace_id)
+                ->where('subject_type', 'video')
+                ->where('subject_id', (int) $video->getKey())
+                ->where('provider', 'postsyncer')
+                ->where('run_token', $runToken)
+                ->orderBy('slot')
+                ->lockForUpdate()
+                ->get();
 
-        $rowsCompleted = [];
-        foreach ($rows as $row) {
-            // D-18: an unfinished, failed or uncertain row can never flip the
-            // subject. There is no `partial` state to fall back to.
-            if ($row->state !== 'succeeded') {
-                return;
+            $rowsCompleted = [];
+            $blockedReason = null;
+            foreach ($rows as $row) {
+                // D-18: an unfinished, failed or uncertain row can never flip
+                // the subject. There is no `partial` state to fall back to.
+                if ($row->state !== 'succeeded') {
+                    $blockedReason = 'group_not_succeeded:'.(string) $row->state;
+                    break;
+                }
+
+                $payload = json_decode((string) $row->request, true);
+                if (! is_array($payload)) {
+                    $blockedReason = 'group_payload_invalid';
+                    break;
+                }
+
+                $rowsCompleted[] = $payload;
             }
 
-            $payload = json_decode((string) $row->request, true);
-            if (! is_array($payload)) {
-                return;
+            $plannedGroups = $progress['planned_groups'] ?? [];
+            $plannedGroups = is_array($plannedGroups) ? $plannedGroups : [];
+
+            // Zero planned groups is a boundary, not a failure: no child was
+            // dispatched, so there is nothing to finalize or report.
+            if ($rows->isEmpty() && $plannedGroups === []) {
+                return ['finalized' => false, 'reason' => null];
             }
 
-            $rowsCompleted[] = $payload;
-        }
-
-        if ($rows->isEmpty()) {
-            return;
-        }
-
-        $derived = $progress;
-        $derived['planned_groups'] = $progress['planned_groups'] ?? [];
-        $derived['completed_groups'] = $rowsCompleted;
-        $derived['current'] = null;
-
-        if (! $this->allPlannedGroupsCompleted($derived)) {
-            return;
-        }
-
-        $completedGroups = $this->completedGroups($progress);
-        $publishedGroups = array_map(
-            fn (array $completed): array => $this->publicGroup($completed),
-            $completedGroups,
-        );
-
-        $progress['state'] = 'succeeded';
-        $progress['completed_groups'] = $completedGroups;
-        $progress['current'] = null;
-
-        // Reconcile against the plan frozen by fanOut(), not a fresh re-plan:
-        // aggregation must be order-independent and drift-fenced like handle().
-        // Rebuild the exact (index, group_key) shape planMetadata persists so
-        // a malformed frozen plan fails closed instead of being finalized.
-        $frozen = $progress['planned_groups'] ?? null;
-        if (! is_array($frozen)) {
-            return;
-        }
-        $frozenGroups = [];
-        foreach ($frozen as $planned) {
-            if (! is_array($planned)
-                || ! is_int($planned['index'] ?? null)
-                || ! is_string($planned['group_key'] ?? null)) {
-                return;
+            if ($rows->isEmpty()) {
+                $blockedReason ??= 'groups_missing';
             }
-            $frozenGroups[] = [
-                'index' => $planned['index'],
-                'group_key' => $planned['group_key'],
-            ];
-        }
 
-        $plan = [
-            'hash' => (string) ($progress['plan_hash'] ?? ''),
-            'groups' => $frozenGroups,
-            'options' => $options,
-        ];
-        $finalized = $this->finalizeSuccess(
-            $video,
-            $publishedGroups,
-            $progress,
-            $plan,
-            $options,
-            $runToken,
-        );
+            if ($blockedReason === null) {
+                $derived = $progress;
+                $derived['planned_groups'] = $plannedGroups;
+                $derived['completed_groups'] = $rowsCompleted;
+                $derived['current'] = null;
 
-        if (! $finalized) {
-            throw new PostsyncerException(
-                'The publish could not be finalized because its approval or cancellation state changed.'
+                if (! $this->allPlannedGroupsCompleted($derived)) {
+                    $blockedReason = 'planned_groups_incomplete';
+                }
+            }
+
+            if ($blockedReason !== null) {
+                return ['finalized' => false, 'reason' => $blockedReason];
+            }
+
+            // Derive the public groups from the LOCKED rows, not the JSON
+            // mirror: which child settled last must not change the outcome.
+            $progress['state'] = 'succeeded';
+            $progress['completed_groups'] = $rowsCompleted;
+            $progress['current'] = null;
+
+            $publishedGroups = array_map(
+                fn (array $completed): array => $this->publicGroup($completed),
+                $rowsCompleted,
             );
+
+            // Reconcile against the plan frozen by fanOut(), not a fresh re-plan:
+            // aggregation must be order-independent and drift-fenced like handle().
+            $frozen = $progress['planned_groups'] ?? null;
+            if (! is_array($frozen)) {
+                return ['finalized' => false, 'reason' => 'frozen_plan_invalid'];
+            }
+            $frozenGroups = [];
+            foreach ($frozen as $planned) {
+                if (! is_array($planned)
+                    || ! is_int($planned['index'] ?? null)
+                    || ! is_string($planned['group_key'] ?? null)) {
+                    return ['finalized' => false, 'reason' => 'frozen_plan_invalid'];
+                }
+                $frozenGroups[] = [
+                    'index' => $planned['index'],
+                    'group_key' => $planned['group_key'],
+                ];
+            }
+
+            $plan = [
+                'hash' => (string) ($progress['plan_hash'] ?? ''),
+                'groups' => $frozenGroups,
+                'options' => $options,
+            ];
+            $finalized = $this->finalizeSuccess(
+                $video,
+                $publishedGroups,
+                $progress,
+                $plan,
+                $options,
+                $runToken,
+            );
+
+            if (! $finalized) {
+                throw new PostsyncerException(
+                    'The publish could not be finalized because its approval or cancellation state changed.'
+                );
+            }
+
+            return ['finalized' => true, 'reason' => null];
+        });
+
+        // D-07/D-18: the recorder runs ONLY after the transaction returned. A
+        // blocked sibling emits exactly one correlated outcome event and never
+        // flips the public state; successful rows stay private in the table.
+        if (! $aggregated['finalized']) {
+            if ($aggregated['reason'] !== null) {
+                $this->recorder->record(new PublishEventData(
+                    workspaceId: $video->workspace_id,
+                    publishableType: $video::class,
+                    publishableId: (int) $video->getKey(),
+                    stage: 'outcome',
+                    jobId: $jobId,
+                    operationId: $this->eventOperationId($progress) ?? $operationId,
+                    runToken: $runToken,
+                    provider: 'postsyncer',
+                    payload: [
+                        'outcome' => 'not_succeeded',
+                        'reason' => $aggregated['reason'],
+                    ],
+                ));
+            }
+
+            return;
         }
 
         $this->recorder->record(PublishEventData::finalize(
