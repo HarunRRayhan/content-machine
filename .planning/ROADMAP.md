@@ -113,7 +113,7 @@ Plans:
   2. A publish no longer holds a queue worker for up to 5 minutes on a single provider wait (bounded polls with job re-release, or provider webhook where supported)
   3. Scheduled status-sync cannot starve a queued publish of the provider rate-limit budget
   4. A multi-group post fans out per group with zero duplicate deliveries (duplicate guards verified under concurrent execution)
-**Plans**: 6/7 plans executed
+**Plans**: 7/7 plans executed
 
 Plans:
 **Wave 1**
@@ -131,7 +131,7 @@ Plans:
 - [x] 03-07-PLAN.md — Fan one video child job per group with the same parent-only final write and no lease columns (PUB-04)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 03-05-PLAN.md — Prove the duplicate guard under real PostgreSQL concurrency and enforce all-or-nothing (PUB-04)
+- [x] 03-05-PLAN.md — Prove the duplicate guard under real PostgreSQL concurrency and enforce all-or-nothing (PUB-04)
 
 **Cross-cutting constraints:** <!-- gsd:generated -->
 - Parent finalization is order-independent: the final state is derived from all child rows, not from which child finishes last.
@@ -245,7 +245,7 @@ publishes are observable from day one; 10 needs 6+7+8(+9); 11 needs 8+9.
 |-------|----------------|--------|-----------|
 | 1. Publish Observability & Monitoring | 8/8 | Complete    | 2026-11-30 |
 | 2. Publish Path Decomposition | 5/5 | Complete    | 2026-11-30 |
-| 3. Publish Progress & Throughput | 6/7 | In Progress | - |
+| 3. Publish Progress & Throughput | 7/7 | In Progress | - |
 | 4. Routing & Multi-Tenancy Guardrails | 0/TBD | Not started | - |
 | 5. Workspace API Completeness | 0/TBD | Not started | - |
 | 6. Recurring Automation Engine | 0/TBD | Not started | - |
