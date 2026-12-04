@@ -2571,8 +2571,8 @@ class PublishVideoAction
 
         $normalized = strtoupper(trim($status));
         $acceptable = $group->publishNow
-            ? ['PUBLISHED', 'IN_QUEUE', 'PENDING', 'QUEUED']
-            : ['SCHEDULED', 'PUBLISHED', 'IN_QUEUE', 'PENDING', 'QUEUED'];
+            ? ['PUBLISHED', 'IN_QUEUE', 'IN_PROGRESS', 'PENDING', 'QUEUED']
+            : ['SCHEDULED', 'PUBLISHED', 'IN_QUEUE', 'IN_PROGRESS', 'PENDING', 'QUEUED'];
 
         if (! in_array($normalized, $acceptable, true)) {
             throw new PostsyncerException("{$context} is not in a publishable state.");

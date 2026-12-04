@@ -1769,6 +1769,39 @@ class PublishPostActionTest extends TestCase
         $this->assertNull($post->postsyncer);
     }
 
+    public function test_publish_now_accepts_a_post_still_in_progress(): void
+    {
+        // TikTok photo posts are still IN_PROGRESS when CM looks the post up right after the create.
+        Http::fake([
+            'postsyncer.com/api/v1/posts' => Http::response(['id' => 42, 'status' => 'IN_QUEUE'], 201),
+            'postsyncer.com/api/v1/posts/42' => Http::response([
+                'id' => 42,
+                'workspace_id' => 15211,
+                'content' => [['text' => 'Caption', 'media' => []]],
+                'platforms' => [['platform' => 'facebook', 'account_id' => 100, 'settings' => [
+                    'post_type' => 'POST', 'caption' => 'Caption',
+                ]]],
+                'status' => 'IN_PROGRESS',
+            ], 200),
+        ]);
+
+        $workspace = Workspace::factory()->create();
+        $this->configureWorkspace($workspace);
+
+        $post = Post::factory()->for($workspace)->create([
+            'status' => 'ready',
+            'language' => 'bn',
+            'platforms' => ['facebook'],
+            'captions' => ['facebook' => 'Caption'],
+        ]);
+
+        $this->action->handle($post, ['confirm_ask' => false]);
+
+        $post->refresh();
+        $this->assertSame('succeeded', $post->publish_state);
+        $this->assertSame('IN_PROGRESS', $post->postsyncer['groups'][0]['status']);
+    }
+
     public function test_failed_create_response_is_not_finalized(): void
     {
         Http::fake([
