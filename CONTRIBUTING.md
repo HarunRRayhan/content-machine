@@ -4,7 +4,7 @@ Thanks for taking a look at Content Machine. The app is in active development. R
 the architecture overview and local setup guide before changing app behavior.
 
 Engineering conventions (Action pattern, DTOs, SOLID, DRY) are required for every PR,
-human or AI-assisted. See [`CLAUDE.md`](CLAUDE.md).
+human or AI-assisted. See [`AGENTS.md`](AGENTS.md).
 
 ## Local development
 

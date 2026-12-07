@@ -7,7 +7,7 @@
  * (resources/css/app.css). Public pages get their own industrial
  * "workshop" identity — a dark charcoal ground, a single safety-orange
  * accent, and stencil/condensed industrial type — while the authenticated
- * dashboard stays on neutral shadcn defaults. See CLAUDE.md's route split.
+ * dashboard stays on neutral shadcn defaults. See AGENTS.md's route split.
  */
 @theme {
     --font-display: 'Big Shoulders Stencil Display', ui-sans-serif, sans-serif;
