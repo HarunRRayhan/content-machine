@@ -31,7 +31,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: Publish Observability & Monitoring** - Every publish outcome is logged, measurable, and alertable; publish success rate is visible in the dashboard (completed 2026-11-30)
 - [x] **Phase 2: Publish Path Decomposition** - God-class publish Actions become focused collaborators with shared post/video state and interface-bound clients (completed 2026-11-30)
-- [ ] **Phase 3: Publish Progress & Throughput** - Normalized per-group progress and bounded provider waits let publishes scale without duplicate deliveries
+- [x] **Phase 3: Publish Progress & Throughput** - Normalized per-group progress and bounded provider waits let publishes scale without duplicate deliveries (completed 2026-12-07)
 - [ ] **Phase 4: Routing & Multi-Tenancy Guardrails** - PostSyncer↔SocialReins routing pinned by matrix tests; workspace scoping enforced by a CI guard
 - [ ] **Phase 5: Workspace API Completeness** - Deck upload, idea promotion, and rate limiting close the verified API gap list
 - [ ] **Phase 6: Recurring Automation Engine** - Content recipes: one-time setup generates, renders, and publishes daily content without a human in the loop
@@ -113,7 +113,7 @@ Plans:
   2. A publish no longer holds a queue worker for up to 5 minutes on a single provider wait (bounded polls with job re-release, or provider webhook where supported)
   3. Scheduled status-sync cannot starve a queued publish of the provider rate-limit budget
   4. A multi-group post fans out per group with zero duplicate deliveries (duplicate guards verified under concurrent execution)
-**Plans**: 7/7 plans executed
+**Plans**: 7/7 plans complete
 
 Plans:
 **Wave 1**
@@ -245,7 +245,7 @@ publishes are observable from day one; 10 needs 6+7+8(+9); 11 needs 8+9.
 |-------|----------------|--------|-----------|
 | 1. Publish Observability & Monitoring | 8/8 | Complete    | 2026-11-30 |
 | 2. Publish Path Decomposition | 5/5 | Complete    | 2026-11-30 |
-| 3. Publish Progress & Throughput | 7/7 | In Progress | - |
+| 3. Publish Progress & Throughput | 7/7 | Complete    | 2026-12-07 |
 | 4. Routing & Multi-Tenancy Guardrails | 0/TBD | Not started | - |
 | 5. Workspace API Completeness | 0/TBD | Not started | - |
 | 6. Recurring Automation Engine | 0/TBD | Not started | - |
