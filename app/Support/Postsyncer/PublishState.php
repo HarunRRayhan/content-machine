@@ -10,6 +10,7 @@ use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
 use App\Support\Telegram\TelegramPublishRequests;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -47,6 +48,13 @@ final class PublishState
     private const POLL_ATTEMPT_CAP = 12;
 
     public const POLL_INTERVAL_SECONDS = 30;
+
+    /**
+     * The row states a planned group can no longer leave on its own. The
+     * aggregate continuation waits for every planned row to reach one of
+     * these before it decides an outcome (D-17/D-18).
+     */
+    private const SETTLED_GROUP_STATES = ['succeeded', 'failed', 'uncertain'];
 
     public function __construct(
         private readonly PostsyncerConfig $config,
@@ -306,22 +314,9 @@ final class PublishState
         return DB::transaction(function () use (
             $subject, $slot, $sequence, $provider, $runToken, $leaseToken, $groupPayload,
         ): bool {
-            $row = DB::table('publish_groups')
-                ->where('workspace_id', (int) $subject->workspace_id)
-                ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
-                ->where('subject_id', (int) $subject->getKey())
-                ->where('slot', $slot)
-                ->where('sequence', $sequence)
-                ->where('provider', $provider)
-                ->lockForUpdate()
-                ->first();
+            $row = self::lockedGroupRow($subject, $slot, $sequence, $provider);
 
-            if ($row === null
-                || ($row->run_token ?? null) === null
-                || ! hash_equals((string) $row->run_token, $runToken)
-                || ($leaseToken !== null
-                    && (($row->lease_token ?? null) === null
-                        || ! hash_equals((string) $row->lease_token, $leaseToken)))) {
+            if ($row === null || ! self::rowTokensMatch($row, $runToken, $leaseToken)) {
                 return false;
             }
 
@@ -335,6 +330,83 @@ final class PublishState
                     'updated_at' => now(),
                 ]);
         });
+    }
+
+    /**
+     * D-17/D-18: record a terminal failure on ONE group row. Exactly the same
+     * identity + token fence as completeGroupCheckpoint, so a stale or
+     * hijacked sibling can never fail another group, and a late failure can
+     * never overwrite a settled success. The subject's publish_state is never
+     * touched here: only the parent finalizes (D-17), and there is no
+     * `partial` state to fall back to (D-18).
+     */
+    public static function failGroupCheckpoint(
+        Post|Video $subject,
+        int $slot,
+        int $sequence,
+        string $provider,
+        string $runToken,
+        ?string $leaseToken,
+        string $error,
+    ): bool {
+        return DB::transaction(function () use (
+            $subject, $slot, $sequence, $provider, $runToken, $leaseToken, $error,
+        ): bool {
+            $row = self::lockedGroupRow($subject, $slot, $sequence, $provider);
+
+            if ($row === null
+                || ! self::rowTokensMatch($row, $runToken, $leaseToken)
+                || (string) $row->state === 'succeeded') {
+                return false;
+            }
+
+            return (bool) DB::table('publish_groups')
+                ->where('id', $row->id)
+                ->update([
+                    'state' => 'failed',
+                    'phase' => null,
+                    'error' => $error,
+                    'updated_at' => now(),
+                ]);
+        });
+    }
+
+    /**
+     * One group row addressed by its full identity, locked for the caller's
+     * transaction (D-07/D-20).
+     */
+    private static function lockedGroupRow(
+        Post|Video $subject,
+        int $slot,
+        int $sequence,
+        string $provider,
+    ): ?stdClass {
+        return DB::table('publish_groups')
+            ->where('workspace_id', (int) $subject->workspace_id)
+            ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
+            ->where('subject_id', (int) $subject->getKey())
+            ->where('slot', $slot)
+            ->where('sequence', $sequence)
+            ->where('provider', $provider)
+            ->lockForUpdate()
+            ->first();
+    }
+
+    /**
+     * A row is owned by this delivery only when its run token matches and, if
+     * the caller presents one, its lease token matches too. Both comparisons
+     * are hash_equals (T-3-09).
+     */
+    private static function rowTokensMatch(
+        stdClass $row,
+        string $runToken,
+        ?string $leaseToken,
+    ): bool {
+        return ($row->run_token ?? null) !== null
+            && hash_equals((string) $row->run_token, $runToken)
+            && ($leaseToken === null
+                || (($row->lease_token ?? null) !== null
+                    && hash_equals((string) $row->lease_token, $leaseToken)));
     }
 
     /**
@@ -437,14 +509,105 @@ final class PublishState
      */
     public static function hasWaitingPollRow(Post|Video $subject, string $runToken): bool
     {
-        return DB::table('publish_groups')
-            ->where('workspace_id', (int) $subject->workspace_id)
-            ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
-            ->where('subject_id', (int) $subject->getKey())
+        return self::groupRowsQuery($subject)
             ->where('run_token', $runToken)
             ->where('poll_attempt', '>', 0)
             ->where('state', '!=', 'uncertain')
             ->exists();
+    }
+
+    /**
+     * Whether this run already owns checkpoint rows. A resumed run must be
+     * validated against them; a legacy in-flight publish (D-04) has none and
+     * stays on the JSON-only path.
+     */
+    public static function hasGroupRowsForRun(Post|Video $subject, string $runToken): bool
+    {
+        return self::groupRowsQuery($subject)
+            ->where('provider', 'postsyncer')
+            ->where('run_token', $runToken)
+            ->exists();
+    }
+
+    /**
+     * D-17/D-18: the readiness gate for the aggregate continuation. A planned
+     * group is settled only when its LATEST workspace-scoped row for this run
+     * is terminal. A missing, foreign or corrupt row is never settled, so the
+     * parent can never decide an outcome while a sibling is still queued,
+     * running or unrecorded. A succeeded row must still carry the planned
+     * group's own index + key in its request payload.
+     *
+     * @param  array<array-key, mixed>  $plannedGroups
+     */
+    public static function allGroupRowsSettled(
+        Post|Video $subject,
+        string $runToken,
+        array $plannedGroups,
+    ): bool {
+        if (trim($runToken) === '' || $plannedGroups === []) {
+            return false;
+        }
+
+        $planned = [];
+        foreach ($plannedGroups as $group) {
+            if (! is_array($group)
+                || ! is_int($group['index'] ?? null)
+                || ! is_string($group['group_key'] ?? null)
+                || trim($group['group_key']) === ''
+                || isset($planned[$group['index']])) {
+                return false;
+            }
+
+            $planned[$group['index']] = $group['group_key'];
+        }
+
+        $latest = [];
+        foreach (self::groupRowsQuery($subject)
+            ->where('provider', 'postsyncer')
+            ->where('run_token', $runToken)
+            ->orderBy('slot')
+            ->orderBy('sequence')
+            ->get() as $row) {
+            $slot = (int) $row->slot;
+            if (! isset($latest[$slot]) || (int) $row->sequence > (int) $latest[$slot]->sequence) {
+                $latest[$slot] = $row;
+            }
+        }
+
+        foreach ($planned as $slot => $groupKey) {
+            $row = $latest[$slot] ?? null;
+
+            if ($row === null
+                || ! in_array((string) $row->state, self::SETTLED_GROUP_STATES, true)) {
+                return false;
+            }
+
+            if ((string) $row->state !== 'succeeded') {
+                continue;
+            }
+
+            $payload = json_decode((string) $row->request, true);
+            if (! is_array($payload)
+                || ($payload['index'] ?? null) !== $slot
+                || ($payload['group_key'] ?? null) !== $groupKey) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The workspace + subject boundary every group-row read shares (D-01/D-04).
+     *
+     * @return Builder
+     */
+    private static function groupRowsQuery(Post|Video $subject)
+    {
+        return DB::table('publish_groups')
+            ->where('workspace_id', (int) $subject->workspace_id)
+            ->where('subject_type', $subject instanceof Post ? 'post' : 'video')
+            ->where('subject_id', (int) $subject->getKey());
     }
 
     private static function lockedWaitGroupRow(Post|Video $subject, int $slot, int $sequence): ?stdClass
@@ -532,11 +695,12 @@ final class PublishState
         ?string $jobId = null,
         ?string $operationId = null,
         ?string $runToken = null,
+        bool $requirePayloadHash = true,
     ): void {
         $invalid = null;
 
-        DB::transaction(function () use ($subject, $progress, &$invalid): void {
-            $invalid = self::invalidGroupRowsMessage($subject, $progress);
+        DB::transaction(function () use ($subject, $progress, $requirePayloadHash, &$invalid): void {
+            $invalid = self::invalidGroupRowsMessage($subject, $progress, $requirePayloadHash);
         });
 
         if ($invalid !== null) {
@@ -548,8 +712,11 @@ final class PublishState
     /**
      * @param  array<string, mixed>  $progress
      */
-    private static function invalidGroupRowsMessage(Post|Video $subject, array $progress): ?string
-    {
+    private static function invalidGroupRowsMessage(
+        Post|Video $subject,
+        array $progress,
+        bool $requirePayloadHash = true,
+    ): ?string {
         $invalid = self::invalidProgressMessage($subject);
         $planned = $progress['planned_groups'] ?? null;
 
@@ -564,7 +731,9 @@ final class PublishState
             // A retry appends a new sequence; the latest row is the one a
             // resumed run validates, not necessarily the first sequence.
             if ($sequence === null
-                || self::invalidGroupRowMessage($subject, $slot, $sequence, 'postsyncer', $progress, true) !== null) {
+                || self::invalidGroupRowMessage(
+                    $subject, $slot, $sequence, 'postsyncer', $progress, $requirePayloadHash,
+                ) !== null) {
                 return $invalid;
             }
         }
@@ -836,6 +1005,28 @@ final class PublishState
             $subject instanceof Post ? self::supplementalGroupsFromContext(...) : null,
         );
 
+        // D-05: a resumed run must prove every planned row it will touch still
+        // exists and is structurally valid before any checkpoint write. The
+        // row payload hash is per-group in-flight progress, not the JSON
+        // mirror's snapshot, so hash equality is not required here; the
+        // structural checks (row present, provider, state, phase) are.
+        if (self::hasGroupRowsForRun($subject, $runToken)) {
+            try {
+                $this->assertGroupRowsForRun(
+                    $subject,
+                    $existing,
+                    null,
+                    is_string($existing['operation_id'] ?? null) ? $existing['operation_id'] : null,
+                    $runToken,
+                    requirePayloadHash: false,
+                );
+            } catch (PostsyncerException) {
+                // The validator already recorded one correlated event. Stop the
+                // run without touching publish_state; the operator reconciles.
+                return null;
+            }
+        }
+
         $legacyAccountFailure = LegacyPublishProgress::isMissingAccountFailure(
             $publishError,
             $existing,
@@ -1024,6 +1215,40 @@ final class PublishState
         return is_array($groups)
             ? array_values(array_filter($groups, static fn (mixed $group): bool => is_array($group)))
             : [];
+    }
+
+    /**
+     * The one planned-group completion predicate shared by both orchestrators
+     * and the aggregate continuation (D-17/D-18): every planned group must
+     * have its exact index + key in the completed list and no group may still
+     * be in flight.
+     *
+     * @param  array<string, mixed>  $progress
+     */
+    public static function allPlannedGroupsCompleted(array $progress): bool
+    {
+        $plannedGroups = $progress['planned_groups'] ?? null;
+
+        if (! is_array($plannedGroups) || ($progress['current'] ?? null) !== null) {
+            return false;
+        }
+
+        $completedGroups = self::completedGroups($progress);
+
+        foreach ($plannedGroups as $planned) {
+            if (! is_array($planned)
+                || ! is_int($planned['index'] ?? null)
+                || ! is_string($planned['group_key'] ?? null)
+                || self::completedGroup(
+                    $completedGroups,
+                    $planned['index'],
+                    $planned['group_key'],
+                ) === null) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

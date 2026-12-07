@@ -7,6 +7,7 @@ use App\Actions\Postsyncer\PublishPostAction;
 use App\Actions\Postsyncer\PublishVideoAction;
 use App\Data\Postsyncer\PublishGroupData;
 use App\Jobs\PublishPostGroupJob;
+use App\Jobs\PublishVideoAggregateJob;
 use App\Jobs\PublishVideoGroupJob;
 use App\Jobs\PublishVideoJob;
 use App\Models\PublishEvent;
@@ -201,6 +202,47 @@ class PublishVideoFanoutTest extends TestCase
         $this->assertSame('succeeded', PublishEvent::query()
             ->where('stage', 'finalize')
             ->first()->payload['outcome']);
+    }
+
+    public function test_video_fan_out_dispatches_the_aggregate_continuation(): void
+    {
+        $this->fakeHappyVideoProvider();
+        $workspace = Workspace::factory()->create();
+        $this->configureVideoWorkspace($workspace);
+        $runToken = 'video-aggregate-run-1';
+        $video = $this->makeVideo($workspace, $runToken);
+        $options = ['platforms' => ['facebook'], 'confirm_ask' => false];
+
+        Queue::fake();
+
+        $this->action->fanOut($video, $options, $runToken, 'parent-job-1', 1);
+
+        // The parent continuation is dispatched after the children...
+        Queue::assertPushed(PublishVideoAggregateJob::class, 1);
+        $this->assertSame('running', $video->fresh()->publish_state);
+
+        // ...and every settled child pokes it again (unique per subject+run).
+        // In production the continuation's lock is released when it runs;
+        // release it here so the child's poke is observable.
+        Queue::releaseUniqueJobLocks();
+        $data = collect(Queue::pushed(PublishVideoGroupJob::class))->first()->group;
+        $this->action->handleGroup($video->fresh(), $data, 'child-job-1', 1);
+
+        Queue::assertPushed(PublishVideoAggregateJob::class, 2);
+
+        // Delivered twice, the continuation finalizes exactly once.
+        $continuation = collect(Queue::pushed(PublishVideoAggregateJob::class))->last();
+        $continuation->handle($this->action);
+        $continuation->handle($this->action);
+
+        $fresh = $video->fresh();
+        $this->assertSame('succeeded', $fresh->publish_state);
+        $this->assertSame('42', $fresh->postsyncer['groups'][0]['post_id']);
+        $this->assertSame(1, PublishEvent::query()
+            ->where('publishable_type', Video::class)
+            ->where('publishable_id', $fresh->getKey())
+            ->where('stage', 'finalize')
+            ->count());
     }
 
     public function test_video_child_does_not_write_lease_columns(): void

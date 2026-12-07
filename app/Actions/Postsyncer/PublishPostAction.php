@@ -7,9 +7,11 @@ use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Data\Postsyncer\PublishGroupData;
 use App\Data\Postsyncer\RepairPostAccountMappingData;
+use App\Jobs\PublishPostAggregateJob;
 use App\Jobs\PublishPostGroupJob;
 use App\Jobs\PublishPostJob;
 use App\Models\Post;
+use App\Models\PublishEvent;
 use App\Models\TelegramPostRequest;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
@@ -665,6 +667,19 @@ class PublishPostAction
 
             dispatch(new PublishPostGroupJob($post, $data, $data->operationId, $childLease));
         }
+
+        // D-16/D-17: the parent continuation. Delayed so the children get a
+        // head start; ShouldBeUnique collapses this dispatch with every
+        // settled child's re-dispatch into one effective aggregation.
+        dispatch(
+            (new PublishPostAggregateJob(
+                $post,
+                $runToken,
+                $options,
+                $this->eventOperationId($progress, $operationId),
+                $claimLeaseId,
+            ))->delay(now()->addSeconds(PublishPostAggregateJob::INITIAL_DELAY_SECONDS))
+        );
     }
 
     /**
@@ -698,6 +713,22 @@ class PublishPostAction
             $state = new PublishState($config, $post->workspace, $this->recorder);
             if (! $config->publishEnabled()) {
                 throw new PostsyncerException('PostSyncer publishing is disabled in Settings.');
+            }
+
+            // D-05: never hand a group to the provider when its checkpoint row
+            // is missing, partial or corrupt. The validator records one
+            // correlated event; stopping here leaves publish_state untouched.
+            try {
+                $state->assertGroupRowsForRun(
+                    $post,
+                    $progress,
+                    $jobId,
+                    $eventOperationId,
+                    $data->runToken,
+                    requirePayloadHash: false,
+                );
+            } catch (PostsyncerException) {
+                return;
             }
 
             $client = $this->postsyncerClient->forConfig(
@@ -744,7 +775,7 @@ class PublishPostAction
 
             // Tokens are checked with hash_equals inside PublishState before
             // any row mutation: a stale sibling can never mark this slot done.
-            PublishState::completeGroupCheckpoint(
+            $settled = PublishState::completeGroupCheckpoint(
                 $post,
                 $data->slot,
                 $data->sequence,
@@ -753,6 +784,19 @@ class PublishPostAction
                 $data->leaseToken,
                 $completed,
             );
+
+            // D-16/D-17: a settled child pokes the parent continuation. The
+            // job is unique per subject + run token, so concurrent siblings
+            // collapse into one effective aggregation.
+            if ($settled) {
+                dispatch(new PublishPostAggregateJob(
+                    $post,
+                    $data->runToken,
+                    $options,
+                    $eventOperationId,
+                    $post->publish_lease_id,
+                ));
+            }
         } catch (PublishWaitException $exception) {
             $this->handlePublishWait(
                 $post,
@@ -894,7 +938,8 @@ class PublishPostAction
         // blocked sibling emits exactly one correlated outcome event and never
         // flips the public state; successful rows stay private in the table.
         if (! $aggregated['finalized']) {
-            if ($aggregated['reason'] !== null) {
+            if ($aggregated['reason'] !== null
+                && ! $this->aggregateOutcomeRecorded($post, $runToken)) {
                 $this->recorder->record(new PublishEventData(
                     workspaceId: $post->workspace_id,
                     publishableType: $post::class,
@@ -923,6 +968,24 @@ class PublishPostAction
             operationId: $this->eventOperationId($progress, $operationId),
             runToken: $runToken,
         ));
+    }
+
+    /**
+     * D-07/D-18: a blocked sibling is reported once per run. The aggregate
+     * continuation can be delivered more than once (a released copy plus a
+     * child's re-dispatch), so the correlated not_succeeded outcome is
+     * deduplicated rather than duplicated.
+     */
+    private function aggregateOutcomeRecorded(Post $post, string $runToken): bool
+    {
+        return PublishEvent::query()
+            ->where('publishable_type', $post::class)
+            ->where('publishable_id', $post->getKey())
+            ->where('stage', 'outcome')
+            ->where('run_token', $runToken)
+            ->get()
+            ->contains(static fn (PublishEvent $event): bool => is_array($event->payload)
+                && ($event->payload['outcome'] ?? null) === 'not_succeeded');
     }
 
     /**
@@ -4084,28 +4147,7 @@ class PublishPostAction
      */
     private function allPlannedGroupsCompleted(array $progress): bool
     {
-        $plannedGroups = $progress['planned_groups'] ?? null;
-
-        if (! is_array($plannedGroups) || ($progress['current'] ?? null) !== null) {
-            return false;
-        }
-
-        $completedGroups = $this->completedGroups($progress);
-
-        foreach ($plannedGroups as $planned) {
-            if (! is_array($planned)
-                || ! is_int($planned['index'] ?? null)
-                || ! is_string($planned['group_key'] ?? null)
-                || $this->completedGroup(
-                    $completedGroups,
-                    $planned['index'],
-                    $planned['group_key'],
-                ) === null) {
-                return false;
-            }
-        }
-
-        return true;
+        return PublishState::allPlannedGroupsCompleted($progress);
     }
 
     /**

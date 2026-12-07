@@ -3,8 +3,11 @@
 namespace App\Jobs;
 
 use App\Actions\Postsyncer\PublishPostAction;
+use App\Data\Observability\PublishEventData;
 use App\Data\Postsyncer\PublishGroupData;
 use App\Models\Post;
+use App\Support\Observability\PublishEventRecorder;
+use App\Support\Postsyncer\PublishState;
 use App\Support\Postsyncer\PublishWaitException;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -13,6 +16,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Queue\SerializesModels;
+use Throwable;
 
 /**
  * One child job per planned publish group (D-16/D-20).
@@ -107,6 +111,52 @@ class PublishPostGroupJob implements ShouldBeUnique, ShouldQueue
             // D-08/D-10/D-14: re-release the SAME child with the provider
             // delay. The authoritative poll counter lives on this group's row.
             $this->release($exception->delaySeconds);
+        }
+    }
+
+    /**
+     * D-17/D-18/WR-02: a child that exhausted its retries records the failure on
+     * ITS OWN row only and emits one correlated outcome event. It never writes
+     * the subject's publish_state (the parent stays the sole final writer) and
+     * never reconciles automatically.
+     */
+    public function failed(?Throwable $exception): void
+    {
+        $reason = $exception === null ? 'unknown' : class_basename($exception);
+
+        $recorded = PublishState::failGroupCheckpoint(
+            $this->post,
+            $this->group->slot,
+            $this->group->sequence,
+            $this->group->provider,
+            $this->group->runToken,
+            $this->group->leaseToken,
+            'group_failed:'.$reason,
+        );
+
+        if (! $recorded) {
+            return;
+        }
+
+        app(PublishEventRecorder::class)->record(new PublishEventData(
+            workspaceId: (int) $this->post->workspace_id,
+            publishableType: $this->post::class,
+            publishableId: (int) $this->post->getKey(),
+            stage: 'outcome',
+            jobId: $this->job?->uuid(),
+            operationId: $this->operationId,
+            runToken: $this->group->runToken,
+            groupKey: $this->group->groupKey,
+            provider: 'postsyncer',
+            payload: [
+                'outcome' => 'group_failed',
+                'slot' => $this->group->slot,
+                'reason' => $reason,
+            ],
+        ));
+
+        if ($exception !== null) {
+            report($exception);
         }
     }
 

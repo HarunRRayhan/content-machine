@@ -6,7 +6,9 @@ use App\Actions\Socialreins\ContinueSplitOnSocialreinsAction;
 use App\Contracts\PostsyncerClientContract;
 use App\Data\Observability\PublishEventData;
 use App\Data\Postsyncer\PublishGroupData;
+use App\Jobs\PublishVideoAggregateJob;
 use App\Jobs\PublishVideoGroupJob;
+use App\Models\PublishEvent;
 use App\Models\Video;
 use App\Models\Workspace;
 use App\Support\Observability\PublishEventRecorder;
@@ -606,6 +608,18 @@ class PublishVideoAction
 
                 dispatch(new PublishVideoGroupJob($video, $data, $data->operationId, $childLease));
             }
+
+            // D-16/D-17: the parent continuation. Delayed so the children get
+            // a head start; ShouldBeUnique collapses this dispatch with every
+            // settled child's re-dispatch into one effective aggregation.
+            dispatch(
+                (new PublishVideoAggregateJob(
+                    $video,
+                    $runToken,
+                    $options,
+                    $eventOperationId,
+                ))->delay(now()->addSeconds(PublishVideoAggregateJob::INITIAL_DELAY_SECONDS))
+            );
         } catch (PublishWaitException $exception) {
             // Planning/checkpointing never waits today, but keep the same
             // same-job release seam as the legacy path if one surfaces (D-08).
@@ -653,6 +667,22 @@ class PublishVideoAction
                 throw new PostsyncerException(PostsyncerConfig::VIDEO_PUBLISH_DISABLED_MESSAGE);
             }
 
+            // D-05: never hand a group to the provider when its checkpoint row
+            // is missing, partial or corrupt. The validator records one
+            // correlated event; stopping here leaves publish_state untouched.
+            try {
+                $state->assertGroupRowsForRun(
+                    $video,
+                    $progress,
+                    $jobId,
+                    $eventOperationId,
+                    $data->runToken,
+                    requirePayloadHash: false,
+                );
+            } catch (PostsyncerException) {
+                return;
+            }
+
             $client = $this->postsyncerClient->forConfig(
                 $config,
                 PostsyncerClient::PUBLISH_RATE_LIMIT_WAIT_SECONDS,
@@ -696,7 +726,7 @@ class PublishVideoAction
 
             // Tokens are hash_equals-checked inside PublishState before any
             // row mutation: a stale sibling can never mark this slot done.
-            PublishState::completeGroupCheckpoint(
+            $settled = PublishState::completeGroupCheckpoint(
                 $video,
                 $data->slot,
                 $data->sequence,
@@ -705,6 +735,18 @@ class PublishVideoAction
                 $data->leaseToken,
                 $completed,
             );
+
+            // D-16/D-17: a settled child pokes the parent continuation. The
+            // job is unique per subject + run token, so concurrent siblings
+            // collapse into one effective aggregation.
+            if ($settled) {
+                dispatch(new PublishVideoAggregateJob(
+                    $video,
+                    $data->runToken,
+                    $options,
+                    $eventOperationId,
+                ));
+            }
         } catch (PublishWaitException $exception) {
             // Reuse the 03-06 video wait catch unchanged: the row counter is
             // authoritative and the child job owns the release (no new wait job).
@@ -869,7 +911,8 @@ class PublishVideoAction
         // blocked sibling emits exactly one correlated outcome event and never
         // flips the public state; successful rows stay private in the table.
         if (! $aggregated['finalized']) {
-            if ($aggregated['reason'] !== null) {
+            if ($aggregated['reason'] !== null
+                && ! $this->aggregateOutcomeRecorded($video, $runToken)) {
                 $this->recorder->record(new PublishEventData(
                     workspaceId: $video->workspace_id,
                     publishableType: $video::class,
@@ -964,6 +1007,24 @@ class PublishVideoAction
 
             return true;
         });
+    }
+
+    /**
+     * D-07/D-18: a blocked sibling is reported once per run. The aggregate
+     * continuation can be delivered more than once (a released copy plus a
+     * child's re-dispatch), so the correlated not_succeeded outcome is
+     * deduplicated rather than duplicated.
+     */
+    private function aggregateOutcomeRecorded(Video $video, string $runToken): bool
+    {
+        return PublishEvent::query()
+            ->where('publishable_type', $video::class)
+            ->where('publishable_id', $video->getKey())
+            ->where('stage', 'outcome')
+            ->where('run_token', $runToken)
+            ->get()
+            ->contains(static fn (PublishEvent $event): bool => is_array($event->payload)
+                && ($event->payload['outcome'] ?? null) === 'not_succeeded');
     }
 
     /**
@@ -2627,28 +2688,7 @@ class PublishVideoAction
      */
     private function allPlannedGroupsCompleted(array $progress): bool
     {
-        $plannedGroups = $progress['planned_groups'] ?? null;
-
-        if (! is_array($plannedGroups) || ($progress['current'] ?? null) !== null) {
-            return false;
-        }
-
-        $completedGroups = $this->completedGroups($progress);
-
-        foreach ($plannedGroups as $planned) {
-            if (! is_array($planned)
-                || ! is_int($planned['index'] ?? null)
-                || ! is_string($planned['group_key'] ?? null)
-                || $this->completedGroup(
-                    $completedGroups,
-                    $planned['index'],
-                    $planned['group_key'],
-                ) === null) {
-                return false;
-            }
-        }
-
-        return true;
+        return PublishState::allPlannedGroupsCompleted($progress);
     }
 
     /**
