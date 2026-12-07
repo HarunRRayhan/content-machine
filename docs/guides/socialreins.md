@@ -112,6 +112,45 @@ first comment, cover and TikTok settings. CM `twitter` is brain `x`.
 - Publish now sends `scheduled_at` = now (brain treats a past time as now and its tick
   publishes within a minute). There is no atomic "publish now" for a group.
 
+## Series lists and playlists
+
+A video that belongs to a series (assigned, with a part number, and declared in its script, as
+the series page shows it) is put in a SocialReins list for that series when it is published
+through this driver. SocialReins turns a list into a playlist on each YouTube channel its posts
+publish to: the playlist is made once, when the first video of the list publishes there, and
+every later video of the list is added to it. The other networks have no playlists; the list
+only orders the posts there. Nothing has to be switched on.
+
+- **One list per series and set.** The list is made with the language's set-limited token, so
+  it belongs to that language's set and holds only that set's posts. A series published in
+  English and in Bangla has two lists (and two playlists, one per channel). Two languages that
+  share a set share the list. The ids are kept on the series
+  (`video_series.socialreins_lists`, keyed by set id).
+- **Made once, reused after.** The list name is the series title (cut to 60 characters,
+  without `<` and `>`), with SocialReins' defaults: no description, **public**. `POST /lists`
+  carries `cm:ws<workspace>:series:<series id>:list:<set id>:<generation>`, so two publishes
+  at the same time, or a create whose answer was lost, end with the same list. Renaming the
+  series later does not rename the list; rename it in SocialReins.
+- **Checked before each use.** `GET /lists/{id}` is read before a video is sent. SocialReins'
+  own `404 not_found` means the list was deleted: a new one is made under the next generation
+  and replaces the stored id. Any other answer (a timeout, a 5xx) keeps the stored list.
+- **Position.** `position` is not the part number: SocialReins counts positions over the posts
+  already in the list, and parts published before this feature are not in it. CM reads the
+  list and sends the position of the first post that belongs to a later part of the series;
+  with none (the usual case, parts published in order) it sends no position and the video is
+  appended. So part 7 lands after part 6 even when parts 1 to 5 are missing, and a part
+  handed over late still lands before the later parts already there.
+- **Only new videos.** A video is added when its post group is created. Videos published
+  earlier are never added by CM; add them in SocialReins if wanted.
+- **The list never stops a video.** If the list cannot be read or made, the video is sent
+  without `list_id`, the reason is kept on the series and logged, and the next video of the
+  series tries again. If SocialReins refuses a post group over its list (`404 not_found`,
+  `422 invalid_set`, `invalid_position` or `invalid_post`), the same request is sent once more
+  without the list under the next sequence.
+
+The series page (`/series/<slug>`) says per language whether the series is linked to a list,
+with the last problem if there was one. PostSyncer publishes are not changed.
+
 ## Idempotency
 
 Every write carries an `Idempotency-Key`: `cm:ws<workspace>:<post|video>:<id>:<language>:<sequence>`.

@@ -9,6 +9,7 @@ once it reaches 1.0.
 ## [Unreleased]
 
 ### Added
+- SocialReins publishing puts a video of a series in a SocialReins list for that series (one per series and SocialReins set, so one per language), made on the first publish and reused after. SocialReins turns the list into a public YouTube playlist named after the series and adds each later video. Only videos published from now on are added; a list problem never stops the video. See [docs/guides/socialreins.md](docs/guides/socialreins.md#series-lists-and-playlists).
 - `accounts:check-health` (every 30 minutes, read-only) alerts when a PostSyncer or SocialReins account needs reconnecting or its sign-in ends within a week: a dashboard notice plus a Telegram message naming the account, the workspace and where to reconnect, sent once per incident.
 
 ### Changed

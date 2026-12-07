@@ -2,6 +2,7 @@
 
 namespace App\Support\Socialreins;
 
+use App\Data\Socialreins\SeriesListData;
 use App\Support\Postsyncer\PublishGroup;
 use Carbon\CarbonImmutable;
 
@@ -63,9 +64,10 @@ final class PostGroupPayloadBuilder
      * @param  list<PublishGroup>  $groups  the planner's groups for one language
      * @param  bool  $video  media is [video, cover?] per group, not an image set
      * @param  list<string>|null  $only  CM platform names to keep (retry of failed platforms)
+     * @param  SeriesListData|null  $list  the series list every post of the group goes in (videos of a series)
      * @return array<string, mixed>|null null when nothing is left to publish
      */
-    public function build(string $language, array $groups, bool $video, ?array $only = null): ?array
+    public function build(string $language, array $groups, bool $video, ?array $only = null, ?SeriesListData $list = null): ?array
     {
         $overrides = [];
         $when = null;
@@ -99,6 +101,8 @@ final class PostGroupPayloadBuilder
             'overrides' => $overrides,
             // One invalid platform must not hold back the rest: brain leaves it out and says why.
             'on_invalid' => 'skip',
+            // Last, so a body without a list is byte for byte what it was before lists.
+            ...($list?->toArray() ?? []),
         ];
     }
 

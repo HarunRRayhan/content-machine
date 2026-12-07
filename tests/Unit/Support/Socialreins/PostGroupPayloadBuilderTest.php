@@ -2,6 +2,7 @@
 
 namespace Tests\Unit\Support\Socialreins;
 
+use App\Data\Socialreins\SeriesListData;
 use App\Models\Workspace;
 use App\Support\Postsyncer\PublishGroup;
 use App\Support\Socialreins\PostGroupPayloadBuilder;
@@ -155,5 +156,23 @@ class PostGroupPayloadBuilderTest extends TestCase
         $this->assertSame(['x'], $this->builder()->build('english', [$group], false, ['twitter'])['platforms']);
         $this->assertSame('skip', $this->builder()->build('english', [$group], false)['on_invalid']);
         $this->assertNull($this->builder()->build('english', [$group], false, []));
+    }
+
+    public function test_a_series_list_adds_list_id_and_position_and_nothing_else_changes(): void
+    {
+        $groups = [$this->group(['youtube', 'facebook'], ['youtube' => "Title\nAbout", 'facebook' => 'FB'], ['https://cm.test/v.mp4'], [
+            'when' => CarbonImmutable::parse('2026-12-07 10:00:00', 'UTC'),
+        ])];
+        $builder = $this->builder();
+
+        $plain = $builder->build('english', $groups, video: true);
+        $appended = $builder->build('english', $groups, video: true, list: new SeriesListData('cccccccc-0000-4000-8000-000000000001'));
+        $placed = $builder->build('english', $groups, video: true, list: new SeriesListData('cccccccc-0000-4000-8000-000000000001', 3));
+
+        $this->assertSame(['social_set_id', 'platforms', 'scheduled_at', 'overrides', 'on_invalid'], array_keys($plain));
+        $this->assertSame($plain + ['list_id' => 'cccccccc-0000-4000-8000-000000000001'], $appended);
+        $this->assertSame($plain + ['list_id' => 'cccccccc-0000-4000-8000-000000000001', 'position' => 3], $placed);
+        // A body without a list is the same bytes as before lists existed.
+        $this->assertStringEndsWith('"on_invalid":"skip"}', PostGroupPayloadBuilder::encode($plain));
     }
 }

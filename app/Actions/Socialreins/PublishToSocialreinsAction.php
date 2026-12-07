@@ -11,6 +11,7 @@ use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Postsyncer\PublishGroup;
 use App\Support\Postsyncer\VideoPublishPlanner;
 use App\Support\Socialreins\PostGroupPayloadBuilder;
+use App\Support\Socialreins\SeriesListLinks;
 use App\Support\Socialreins\SocialreinsClient;
 use App\Support\Socialreins\SocialreinsConfig;
 use App\Support\Socialreins\SocialreinsException;
@@ -18,6 +19,7 @@ use App\Support\Socialreins\SocialreinsResults;
 use App\Support\Telegram\TelegramPublishRequests;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Throwable;
 
 /**
  * The publish job's body: plan with CM's own planners, freeze one `POST /post-groups`
@@ -35,13 +37,21 @@ use InvalidArgumentException;
  * - Every create asks for `on_invalid: skip`: a platform brain left out as invalid has no post
  *   there, so the group retry cannot reach it. The next run plans it again from the subject as
  *   it is now and sends a new group (new sequence, new key) with only those platforms.
+ * - A video of a series goes in the series' SocialReins list (`list_id`, `position`), which
+ *   SocialReins turns into a playlist where the network has them. The list is optional: with
+ *   none the video is sent without it, and a request brain refuses over its list is sent
+ *   again without the list (new sequence, new key).
  */
 class PublishToSocialreinsAction
 {
+    /** Brain's 422s of a create that are (or may be) about its `list_id` and `position`. */
+    private const LIST_REFUSALS = ['invalid_set', 'invalid_position', 'invalid_post'];
+
     public function __construct(
         private readonly SettleSocialreinsSubjectAction $settle,
         private readonly ReconcileSocialreinsGroupsAction $reconcile,
         private readonly ResolveSocialreinsGroupAction $resolve,
+        private readonly EnsureSeriesListAction $seriesList,
     ) {}
 
     /** @param  array{when?: string|null, platforms?: list<string>, confirm_ask?: bool, telegram_request_id?: int}  $options */
@@ -66,8 +76,13 @@ class PublishToSocialreinsAction
 
             if ($pending !== []) {
                 foreach ($pending as $row) {
-                    if ($this->resolve->handle($row) === ResolveSocialreinsGroupAction::MISSING) {
+                    $found = $this->resolve->handle($row);
+
+                    if ($found === ResolveSocialreinsGroupAction::MISSING) {
                         $this->send($row);
+                    } elseif ($found === ResolveSocialreinsGroupAction::REJECTED && ($again = $this->withoutList($row, null)) !== null) {
+                        // The lookup does not keep brain's reason: a refused request that named a list is tried once without it.
+                        $this->send($again);
                     }
                 }
             } else {
@@ -221,7 +236,9 @@ class PublishToSocialreinsAction
             if ($planner instanceof PostPublishPlanner && in_array('instagram', $only, true) && ($error = $planner->motionError($language)) !== null) {
                 throw new PostsyncerException($error);
             }
-            $payload = $builder->build($language, $languageGroups, $video, array_values($only));
+            // A video of a series goes in the series' list; without one it publishes all the same.
+            $list = $subject instanceof Video ? $this->seriesList->handle($subject, $language, $config) : null;
+            $payload = $builder->build($language, $languageGroups, $video, array_values($only), $list);
             if ($payload !== null) {
                 $payloads[$language] = PostGroupPayloadBuilder::encode($payload);
             }
@@ -238,25 +255,78 @@ class PublishToSocialreinsAction
             $created = [];
 
             foreach ($payloads as $language => $json) {
-                $sequence = 1 + (int) SocialreinsGroup::query()
-                    ->where('subject_type', $kind)
-                    ->where('subject_id', $subject->getKey())
-                    ->where('language', $language)
-                    ->max('sequence');
-
-                $created[] = SocialreinsGroup::query()->create([
-                    'workspace_id' => $subject->workspace_id,
-                    'subject_type' => $kind,
-                    'subject_id' => $subject->getKey(),
-                    'language' => $language,
-                    'sequence' => $sequence,
-                    'idempotency_key' => "cm:ws{$subject->workspace_id}:{$kind}:{$subject->getKey()}:{$language}:{$sequence}",
-                    'state' => SocialreinsGroup::PENDING,
-                    'request' => $json,
-                ]);
+                $created[] = $this->freeze($subject->workspace_id, $kind, $subject->getKey(), $language, $json);
             }
 
             return $created;
+        });
+    }
+
+    /** Store one request under the next sequence of its subject and language. Run it under the subject's row lock. */
+    private function freeze(int $workspaceId, string $kind, int $subjectId, string $language, string $json): SocialreinsGroup
+    {
+        $sequence = 1 + (int) SocialreinsGroup::query()
+            ->where('subject_type', $kind)
+            ->where('subject_id', $subjectId)
+            ->where('language', $language)
+            ->max('sequence');
+
+        return SocialreinsGroup::query()->create([
+            'workspace_id' => $workspaceId,
+            'subject_type' => $kind,
+            'subject_id' => $subjectId,
+            'language' => $language,
+            'sequence' => $sequence,
+            'idempotency_key' => "cm:ws{$workspaceId}:{$kind}:{$subjectId}:{$language}:{$sequence}",
+            'state' => SocialreinsGroup::PENDING,
+            'request' => $json,
+        ]);
+    }
+
+    /**
+     * The same request without its series list, frozen under the next sequence: for a request
+     * brain refused over the list (the list is gone or of another set, or the position is not
+     * taken). The list is optional, so the video goes out without it; the reason is kept on the
+     * series, and the next video of the series reads the list again and makes a new one if needed.
+     *
+     * @return SocialreinsGroup|null null when the refusal has nothing to do with a list
+     */
+    private function withoutList(SocialreinsGroup $row, ?SocialreinsException $refusal): ?SocialreinsGroup
+    {
+        $body = json_decode($row->request, true);
+
+        if (! is_array($body) || ! array_key_exists('list_id', $body)) {
+            return null;
+        }
+
+        $aboutList = $refusal === null
+            || ($refusal->status === 404 && $refusal->errorCode === 'not_found')
+            || in_array($refusal->errorCode, self::LIST_REFUSALS, true);
+
+        if (! $aboutList) {
+            return null;
+        }
+
+        $subject = $row->subject();
+        $series = $subject instanceof Video ? $subject->series : null;
+        if ($series !== null && is_string($body['social_set_id'] ?? null)) {
+            try {
+                SeriesListLinks::recordProblem($series, $body['social_set_id'], 'SocialReins refused the list for '
+                    .($subject->human_id ?? 'a video').', which was sent without it'
+                    .($refusal === null ? '.' : ': '.$refusal->getMessage()));
+            } catch (Throwable) {
+                // The note is for the series page only; the video goes on without it.
+            }
+        }
+
+        unset($body['list_id'], $body['position']);
+        $json = PostGroupPayloadBuilder::encode($body);
+
+        return DB::transaction(function () use ($row, $json): SocialreinsGroup {
+            $class = $row->subject_type === 'video' ? Video::class : Post::class;
+            $class::query()->whereKey($row->subject_id)->lockForUpdate()->first();
+
+            return $this->freeze($row->workspace_id, $row->subject_type, $row->subject_id, $row->language, $json);
         });
     }
 
@@ -423,6 +493,10 @@ class PublishToSocialreinsAction
             // The key was used by a different body: ask what it made instead of guessing.
             if ($exception->errorCode === 'idempotency_key_reused') {
                 $this->resolve->handle($row);
+            }
+
+            if ($exception->isDefinitive() && ($again = $this->withoutList($row, $exception)) !== null) {
+                $this->send($again);
             }
 
             return;

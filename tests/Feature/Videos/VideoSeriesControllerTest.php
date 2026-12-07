@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Models\Video;
 use App\Models\VideoSeries;
 use App\Models\Workspace;
+use App\Support\Socialreins\SocialreinsConfig;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Inertia\Testing\AssertableInertia as Assert;
 use Tests\TestCase;
@@ -95,5 +96,26 @@ class VideoSeriesControllerTest extends TestCase
         $this->actingAs($user);
 
         return $workspace;
+    }
+
+    public function test_series_page_says_whether_the_series_has_a_socialreins_list(): void
+    {
+        $workspace = $this->actingAsWorkspaceMember();
+        Video::factory()->for($workspace)->declaresSeries()->create(['human_id' => 'V-85']);
+        $series = (new SaveVideoSeriesAction)->handle($workspace, new SaveVideoSeriesData('vpn', 'VPN', ['V-85']));
+
+        $this->get('/series/vpn')->assertInertia(fn (Assert $page) => $page->where('series.socialreins_lists', []));
+
+        SocialreinsConfig::write($workspace, [
+            'publish_driver' => 'socialreins',
+            'languages' => ['english' => ['set_id' => '11111111-1111-4111-8111-111111111111', 'token' => 't']],
+        ]);
+        $series->forceFill(['socialreins_lists' => ['11111111-1111-4111-8111-111111111111' => ['list_id' => 'list-en']]])->save();
+
+        $this->get('/series/vpn')->assertInertia(fn (Assert $page) => $page
+            ->has('series.socialreins_lists', 1)
+            ->where('series.socialreins_lists.0.language', 'english')
+            ->where('series.socialreins_lists.0.linked', true)
+            ->where('series.socialreins_lists.0.error', null));
     }
 }

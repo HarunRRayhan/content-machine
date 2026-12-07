@@ -2861,6 +2861,24 @@
     line-height: 1.55;
 }
 
+.studio-page .series-list-link {
+    margin-top: 0.5rem;
+    color: var(--ink-soft);
+    font-size: 0.8rem;
+    line-height: 1.5;
+}
+
+.studio-page .series-list-language {
+    margin-right: 0.4rem;
+    color: var(--ink);
+    font-weight: 600;
+    text-transform: capitalize;
+}
+
+.studio-page .series-list-error {
+    color: var(--accent);
+}
+
 .studio-page .series-index-total {
     flex: none;
     padding-bottom: 0.35rem;
