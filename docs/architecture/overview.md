@@ -31,7 +31,7 @@ with the operator-only [`cm:cleanup-orphan-media` command](../operations/orphan-
   [API guide](../guides/api.md) for current endpoints and remaining gaps.
 - `/mcp` exposes workspace-token tools over Streamable HTTP for supported content operations.
 
-Writes follow the Action pattern documented in [`CLAUDE.md`](../../CLAUDE.md).
+Writes follow the Action pattern documented in [`AGENTS.md`](../../AGENTS.md).
 Controllers validate and translate requests. Actions own the operation, and API
 Resources define serialized records.
 
