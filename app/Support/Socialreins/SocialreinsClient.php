@@ -99,6 +99,52 @@ class SocialreinsClient
         }
     }
 
+    /**
+     * POST /lists: a list, which on YouTube becomes a playlist of each channel its posts
+     * publish to. A set-limited token makes a list of its own set.
+     *
+     * @param  array{name: string, social_set_id: string}  $body
+     * @return array<string, mixed> the list: `id`, `name`, `social_set_id`, `items`, `playlists`
+     */
+    public function createList(string $key, array $body): array
+    {
+        return $this->listBody($this->send(fn (PendingRequest $http) => $http
+            ->withHeaders(['Idempotency-Key' => $key])
+            ->post($this->url('/lists'), $body)));
+    }
+
+    /**
+     * GET /lists/{id}: the list with its `items` (`post_id`, 1-based `position`) in order.
+     *
+     * @return array<string, mixed>|null null when brain says the list is not there: deleted,
+     *                                   or of a set this token does not see
+     */
+    public function postList(string $listId): ?array
+    {
+        try {
+            return $this->listBody($this->send(fn (PendingRequest $http) => $http
+                ->get($this->url('/lists/'.rawurlencode($listId)))));
+        } catch (SocialreinsException $exception) {
+            // Brain's own 404 only: a 404 from anything in front of it does not say the list is gone.
+            if ($exception->status === 404 && $exception->errorCode === 'not_found') {
+                return null;
+            }
+
+            throw $exception;
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private function listBody(Response $response): array
+    {
+        $body = $this->decode($response);
+        if (! is_string($body['id'] ?? null) || $body['id'] === '') {
+            throw new SocialreinsException('SocialReins answered without a list.', $response->status());
+        }
+
+        return $body;
+    }
+
     /** @return array{group_id: string, posts: array<mixed>, expected_targets: int} */
     private function groupBody(Response $response): array
     {

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Videos;
 use App\Http\Controllers\Controller;
 use App\Models\VideoSeries;
 use App\Models\Workspace;
+use App\Support\Socialreins\SeriesListLinks;
 use App\Support\Videos\VideoScriptSeries;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -46,7 +47,8 @@ class VideoSeriesController extends Controller
 
     public function show(string $slug): Response
     {
-        abort_if(Workspace::current() === null, 404);
+        $workspace = Workspace::current();
+        abort_if($workspace === null, 404);
 
         $series = VideoSeries::query()->where('slug', $slug)->with('videos')->firstOrFail();
 
@@ -60,6 +62,7 @@ class VideoSeriesController extends Controller
                     'part' => $video->series_part,
                     'status' => $video->status,
                 ])->all(),
+                'socialreins_lists' => SeriesListLinks::summary($series, $workspace),
             ],
         ]);
     }

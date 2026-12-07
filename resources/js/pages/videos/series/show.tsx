@@ -2,7 +2,13 @@ import { Head, Link } from '@inertiajs/react';
 import { ArrowUpRight } from 'lucide-react';
 
 type Part = { human_id: string; title: string; part: number; status: string };
-type Series = { slug: string; title: string; videos: Part[] };
+type ListLink = { language: string; linked: boolean; error: string | null };
+type Series = {
+    slug: string;
+    title: string;
+    videos: Part[];
+    socialreins_lists?: ListLink[];
+};
 
 export default function SeriesShow({ series }: { series: Series }) {
     return (
@@ -21,6 +27,26 @@ export default function SeriesShow({ series }: { series: Series }) {
                             <p className="series-intro">
                                 Follow the videos in order, or open any part.
                             </p>
+                            {(series.socialreins_lists ?? []).map((list) => (
+                                <p
+                                    key={list.language}
+                                    className="series-list-link"
+                                    data-linked={list.linked}
+                                >
+                                    <span className="series-list-language">
+                                        {list.language}
+                                    </span>
+                                    {list.linked
+                                        ? 'Linked to a SocialReins list. New videos join its playlist.'
+                                        : 'No SocialReins list yet. One is made when the next video of this series is published.'}
+                                    {list.error && (
+                                        <span className="series-list-error">
+                                            {' '}
+                                            Last problem: {list.error}
+                                        </span>
+                                    )}
+                                </p>
+                            ))}
                         </div>
                         <div className="series-show-count">
                             <strong>{series.videos.length}</strong>
