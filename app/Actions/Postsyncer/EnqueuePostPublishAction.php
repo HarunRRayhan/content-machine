@@ -12,6 +12,8 @@ use App\Support\Postsyncer\PostsyncerConfig;
 use App\Support\Postsyncer\PostsyncerException;
 use App\Support\Socialreins\SocialreinsConfig;
 use App\Support\Telegram\TelegramPublishRequests;
+use Carbon\CarbonImmutable;
+use Carbon\Exceptions\InvalidFormatException;
 use Illuminate\Bus\UniqueLock;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Support\Facades\DB;
@@ -416,10 +418,60 @@ class EnqueuePostPublishAction
             $progress['planned_groups'] = [];
         }
 
+        // A schedule that passed before anything was sent can never be met, so
+        // a retry may move it to a new future time.
+        $when = $requested['when'] ?? null;
+        if (is_string($when) && $this->canMoveMissedSchedule($post, $progress, $when)) {
+            $progress['rescheduled'][] = [
+                'from' => $options['when'],
+                'to' => $when,
+                'dropped_current' => $progress['current'] ?? null,
+                'at' => now()->toISOString(),
+            ];
+            $options['when'] = $when;
+            $progress['options'] = $options;
+            if (isset($progress['split']['socialreins']['when'])) {
+                $progress['split']['socialreins']['when'] = $when;
+            }
+            $progress['current'] = null;
+            $progress['plan_hash'] = null;
+            $progress['planned_groups'] = [];
+        }
+
         // All other values are intentionally ignored on resume. This
         // preserves the original schedule even when a retry caller sends no
         // options at all.
         return [$options, $progress];
+    }
+
+    /**
+     * True only while no group was completed or skipped (a retryable checkpoint
+     * means PostSyncer holds no post for it), the stored time is past and the
+     * new one is in the future.
+     *
+     * @param  array<string, mixed>  $progress
+     */
+    private function canMoveMissedSchedule(Post $post, array $progress, string $when): bool
+    {
+        $stored = $progress['options']['when'] ?? null;
+
+        if (! is_string($stored) || trim($stored) === '' || trim($when) === ''
+            || $this->hasCompletedGroups($progress)
+            || ($progress['abandoned'] ?? []) !== []
+            || ($progress['options']['append_missing'] ?? false) === true) {
+            return false;
+        }
+
+        // Times without an offset are workspace time, as in PostPublishPlanner.
+        $timezone = $post->workspace?->timezone;
+        $timezone = is_string($timezone) && trim($timezone) !== '' ? $timezone : 'Asia/Dhaka';
+
+        try {
+            return CarbonImmutable::parse($stored, $timezone)->isPast()
+                && CarbonImmutable::parse($when, $timezone)->isFuture();
+        } catch (InvalidFormatException) {
+            return false;
+        }
     }
 
     /**

@@ -229,4 +229,95 @@ class EnqueuePostPublishActionTest extends TestCase
 
         Queue::assertNothingPushed();
     }
+
+    public function test_retry_moves_a_missed_schedule_when_nothing_was_sent(): void
+    {
+        Queue::fake();
+        $this->travelTo('2026-12-22 08:00:00+06:00');
+
+        $post = $this->failedScheduledPost([]);
+
+        (new EnqueuePostPublishAction)->handle($post, $post->workspace, ['when' => '2026-12-23T02:31:00+06:00']);
+
+        $progress = $post->fresh()->publish_progress;
+        $this->assertSame('2026-12-23T02:31:00+06:00', $progress['options']['when']);
+        $this->assertSame('2026-12-23T02:31:00+06:00', $progress['split']['socialreins']['when']);
+        $this->assertNull($progress['current']);
+        $this->assertNull($progress['plan_hash']);
+        $this->assertSame([], $progress['planned_groups']);
+        $this->assertSame('2026-12-22T05:49:00+06:00', $progress['rescheduled'][0]['from']);
+        $this->assertSame('request-1', $progress['rescheduled'][0]['dropped_current']['idempotency_key']);
+        Queue::assertPushed(PublishPostJob::class, fn (PublishPostJob $job): bool => $job->options['when'] === '2026-12-23T02:31:00+06:00');
+    }
+
+    public function test_retry_keeps_the_schedule_once_a_group_was_completed(): void
+    {
+        Queue::fake();
+        $this->travelTo('2026-12-22 08:00:00+06:00');
+
+        $post = $this->failedScheduledPost([['index' => 0, 'post_id' => '1']]);
+
+        (new EnqueuePostPublishAction)->handle($post, $post->workspace, ['when' => '2026-12-23T02:31:00+06:00']);
+
+        $this->assertSame('2026-12-22T05:49:00+06:00', $post->fresh()->publish_progress['options']['when']);
+    }
+
+    public function test_retry_reads_a_time_without_an_offset_as_workspace_time(): void
+    {
+        Queue::fake();
+        // 08:00 in Dhaka, so 07:00 local is already past although it is ahead of UTC now.
+        $this->travelTo('2026-12-22 08:00:00+06:00');
+
+        $post = $this->failedScheduledPost([]);
+
+        (new EnqueuePostPublishAction)->handle($post, $post->workspace, ['when' => '2026-12-22T07:00:00']);
+
+        $this->assertSame('2026-12-22T05:49:00+06:00', $post->fresh()->publish_progress['options']['when']);
+    }
+
+    public function test_retry_keeps_a_schedule_that_has_not_passed(): void
+    {
+        Queue::fake();
+        $this->travelTo('2026-12-22 05:00:00+06:00');
+
+        $post = $this->failedScheduledPost([]);
+
+        (new EnqueuePostPublishAction)->handle($post, $post->workspace, ['when' => '2026-12-23T02:31:00+06:00']);
+
+        $this->assertSame('2026-12-22T05:49:00+06:00', $post->fresh()->publish_progress['options']['when']);
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $completed
+     */
+    private function failedScheduledPost(array $completed): Post
+    {
+        $workspace = Workspace::factory()->create();
+        $this->configureWorkspace($workspace);
+
+        return Post::factory()->for($workspace)->create([
+            'publish_state' => 'failed',
+            'publish_progress' => [
+                'version' => 1,
+                'operation_id' => 'operation-1',
+                'run_token' => 'run-1',
+                'options' => ['when' => '2026-12-22T05:49:00+06:00', 'confirm_ask' => false],
+                'split' => [
+                    'postsyncer' => ['tiktok'],
+                    'socialreins' => ['when' => '2026-12-22T05:49:00+06:00', 'platforms' => ['facebook']],
+                ],
+                'plan_hash' => 'plan-1',
+                'planned_groups' => [['index' => 0, 'group_key' => 'group-1']],
+                'completed_groups' => $completed,
+                'current' => [
+                    'index' => 0,
+                    'group_key' => 'group-1',
+                    'phase' => 'retryable',
+                    'idempotency_key' => 'request-1',
+                    'media_ids' => [915],
+                ],
+                'state' => 'failed',
+            ],
+        ]);
+    }
 }
