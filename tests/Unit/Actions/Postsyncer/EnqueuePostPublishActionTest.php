@@ -262,6 +262,19 @@ class EnqueuePostPublishActionTest extends TestCase
         $this->assertSame('2026-12-22T05:49:00+06:00', $post->fresh()->publish_progress['options']['when']);
     }
 
+    public function test_retry_reads_a_time_without_an_offset_as_workspace_time(): void
+    {
+        Queue::fake();
+        // 08:00 in Dhaka, so 07:00 local is already past although it is ahead of UTC now.
+        $this->travelTo('2026-12-22 08:00:00+06:00');
+
+        $post = $this->failedScheduledPost([]);
+
+        (new EnqueuePostPublishAction)->handle($post, $post->workspace, ['when' => '2026-12-22T07:00:00']);
+
+        $this->assertSame('2026-12-22T05:49:00+06:00', $post->fresh()->publish_progress['options']['when']);
+    }
+
     public function test_retry_keeps_a_schedule_that_has_not_passed(): void
     {
         Queue::fake();

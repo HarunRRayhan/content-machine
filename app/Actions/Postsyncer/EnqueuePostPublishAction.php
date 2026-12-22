@@ -421,7 +421,7 @@ class EnqueuePostPublishAction
         // A schedule that passed before anything was sent can never be met, so
         // a retry may move it to a new future time.
         $when = $requested['when'] ?? null;
-        if (is_string($when) && $this->canMoveMissedSchedule($progress, $when)) {
+        if (is_string($when) && $this->canMoveMissedSchedule($post, $progress, $when)) {
             $progress['rescheduled'][] = [
                 'from' => $options['when'],
                 'to' => $when,
@@ -451,7 +451,7 @@ class EnqueuePostPublishAction
      *
      * @param  array<string, mixed>  $progress
      */
-    private function canMoveMissedSchedule(array $progress, string $when): bool
+    private function canMoveMissedSchedule(Post $post, array $progress, string $when): bool
     {
         $stored = $progress['options']['when'] ?? null;
 
@@ -462,9 +462,13 @@ class EnqueuePostPublishAction
             return false;
         }
 
+        // Times without an offset are workspace time, as in PostPublishPlanner.
+        $timezone = $post->workspace?->timezone;
+        $timezone = is_string($timezone) && trim($timezone) !== '' ? $timezone : 'Asia/Dhaka';
+
         try {
-            return CarbonImmutable::parse($stored)->isPast()
-                && CarbonImmutable::parse($when)->isFuture();
+            return CarbonImmutable::parse($stored, $timezone)->isPast()
+                && CarbonImmutable::parse($when, $timezone)->isFuture();
         } catch (InvalidFormatException) {
             return false;
         }
